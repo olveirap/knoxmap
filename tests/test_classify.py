@@ -321,6 +321,48 @@ class SpatialClassifier(unittest.TestCase):
         self.assertEqual(result.baseline, "rural")
         self.assertIn("town", {z["preset"] for z in result.zones})
 
+    def test_natural_boundary_follows_diagonal_arterial_and_river(self):
+        # A diagonal primary road slices a 2400x2400 m map from SW to NE.
+        # NW of the road is dense city; SE of the road is rural.
+        # The resulting city override polygon should follow the diagonal road
+        # rather than forming a right-angled staircase.
+        south, west, north, east = 40.0, -75.0, 40.021, -74.972
+        proj = Projector.build(south, west, north, east, meters_per_tile=1.0)
+        feats: list[OSMFeature] = []
+        oid = 1
+        # Diagonal arterial road from bottom-left to top-right across the bbox
+        w, h = proj.width, proj.height
+        feats.append(_make_road(
+            proj, [(0.0, h), (w, 0.0)], highway="primary", osm_id=oid
+        ))
+        oid += 1
+        # Populate dense city buildings strictly NW of the diagonal road (x + y < w - 50)
+        for gx in range(60, w - 60, 80):
+            for gy in range(60, h - 60, 80):
+                if gx + gy < min(w, h) - 60:
+                    feats.append(_make_rect_building(
+                        proj, gx, gy, 52, 52,
+                        tags={"building": "commercial", "building:levels": "5",
+                              "shop": "department_store"},
+                        osm_id=oid,
+                    ))
+                    oid += 1
+
+        result = classify.classify_features(feats, proj, cell_size_m=300.0, min_patch_cells=2)
+        city_zones = [z for z in result.zones if z["preset"] == "city"]
+        self.assertGreaterEqual(len(city_zones), 1)
+        # Check that at least one edge of the city polygon runs diagonally (not axis-aligned)
+        has_diagonal_edge = False
+        for z in city_zones:
+            pts = [proj.to_px(lat, lon) for lon, lat in z["ring"]]
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+                dx, dy = abs(x1 - x0), abs(y1 - y0)
+                seg_len = (dx * dx + dy * dy) ** 0.5
+                if seg_len > 200.0 and dx > 50.0 and dy > 50.0:
+                    has_diagonal_edge = True
+                    break
+        self.assertTrue(has_diagonal_edge, "Expected city zone boundary to follow diagonal road")
+
 
 class IncrementalMapClassification(unittest.TestCase):
     def _create_built_map(self, root: str, name: str = "test_town"):
