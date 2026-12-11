@@ -161,28 +161,43 @@ def _shoelace_area(xs: np.ndarray, ys: np.ndarray) -> float:
     return 0.5 * abs(float(np.dot(xs, np.roll(ys, -1)) - np.dot(ys, np.roll(xs, -1))))
 
 
+def _clip_polygon(proj: Projector, shape: dict | None):
+    """Selection polygon in rotated tile coordinates (drawn shape or bbox)."""
+    if isinstance(shape, dict):
+        gtype = shape.get("type")
+        coords = shape.get("coordinates") or []
+        poly_lists = (
+            [coords] if gtype == "Polygon"
+            else (coords if gtype == "MultiPolygon" else [])
+        )
+        shapes = []
+        for poly in poly_lists:
+            if not poly or len(poly[0]) < 3:
+                continue
+            ring = [proj.to_px(lat, lon) for lon, lat in poly[0]]
+            s = Polygon(ring)
+            if not s.is_valid:
+                s = s.buffer(0)
+            shapes.extend(parts(s))
+        if shapes:
+            return unary_union(shapes)
+    # Clip to the user's drawn bbox so rotated canvas corners outside the
+    # selection never skew the baseline or emit stray override zones.
+    bbox_ring = [
+        proj.to_px(proj.south, proj.west),
+        proj.to_px(proj.south, proj.east),
+        proj.to_px(proj.north, proj.east),
+        proj.to_px(proj.north, proj.west),
+    ]
+    poly = Polygon(bbox_ring)
+    return poly if poly.is_valid else poly.buffer(0)
+
+
 def _active_cell_mask(proj: Projector, gw: int, gh: int, cell_tiles: float,
-                      shape: dict | None) -> np.ndarray:
-    """Boolean mask of analysis cells inside the map's drawn shape (if any)."""
-    if not isinstance(shape, dict):
+                      clip_poly) -> np.ndarray:
+    """Boolean mask of analysis cells inside the map's drawn selection."""
+    if clip_poly is None or clip_poly.is_empty:
         return np.ones((gh, gw), dtype=bool)
-    gtype = shape.get("type")
-    coords = shape.get("coordinates") or []
-    poly_lists = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
-    if not poly_lists:
-        return np.ones((gh, gw), dtype=bool)
-    shapes = []
-    for poly in poly_lists:
-        if not poly or len(poly[0]) < 3:
-            continue
-        ring = [proj.to_px(lat, lon) for lon, lat in poly[0]]
-        s = Polygon(ring)
-        if not s.is_valid:
-            s = s.buffer(0)
-        shapes.extend(parts(s))
-    if not shapes:
-        return np.ones((gh, gw), dtype=bool)
-    union_shape = unary_union(shapes)
     mask = np.zeros((gh, gw), dtype=bool)
     for r in range(gh):
         y0 = r * cell_tiles
@@ -190,37 +205,48 @@ def _active_cell_mask(proj: Projector, gw: int, gh: int, cell_tiles: float,
         for c in range(gw):
             x0 = c * cell_tiles
             x1 = min(proj.width, (c + 1) * cell_tiles)
-            if union_shape.intersects(box(x0, y0, x1, y1)):
+            if clip_poly.intersects(box(x0, y0, x1, y1)):
                 mask[r, c] = True
     return mask if mask.any() else np.ones((gh, gw), dtype=bool)
 
 
 def _sample_worldcover_cells(worldcover_grid: np.ndarray | None,
-                             gw: int, gh: int) -> tuple[np.ndarray, np.ndarray] | None:
-    """Aggregate a 2D WorldCover class array into per-cell (built_frac, veg_crop_frac)."""
+                             proj: Projector,
+                             gw: int, gh: int,
+                             cell_tiles: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """Sample a north-up WorldCover class array into rotated analysis cells.
+
+    `worldcover_grid` is always north-up over `proj.latlon_bbox()` (as returned
+    by `WorldCover.rasterise()`), while the analysis grid lives in `proj`'s
+    rotated tile space. Each cell is sampled on a 4x4 sub-grid in tile space
+    and inverted through `proj.to_latlon_many()` so WorldCover aligns exactly
+    with rotated streets and buildings.
+    """
     if worldcover_grid is None:
         return None
     arr = np.asarray(worldcover_grid)
     if arr.ndim != 2 or arr.size == 0:
         return None
     h, w = arr.shape
-    built = np.zeros((gh, gw), dtype=np.float64)
-    veg = np.zeros((gh, gw), dtype=np.float64)
-    y_edges = np.linspace(0, h, gh + 1, dtype=int)
-    x_edges = np.linspace(0, w, gw + 1, dtype=int)
-    is_built = (arr == _WC_BUILT)
-    is_veg = np.isin(arr, _WC_VEG_CROP)
-    for r in range(gh):
-        r0, r1 = y_edges[r], max(y_edges[r] + 1, y_edges[r + 1])
-        r1 = min(h, r1)
-        for c in range(gw):
-            c0, c1 = x_edges[c], max(x_edges[c] + 1, x_edges[c + 1])
-            c1 = min(w, c1)
-            patch_size = (r1 - r0) * (c1 - c0)
-            if patch_size <= 0:
-                continue
-            built[r, c] = float(is_built[r0:r1, c0:c1].sum()) / patch_size
-            veg[r, c] = float(is_veg[r0:r1, c0:c1].sum()) / patch_size
+    ext_s, ext_w, ext_n, ext_e = proj.latlon_bbox()
+    lat_span = max(1e-9, ext_n - ext_s)
+    lon_span = max(1e-9, ext_e - ext_w)
+
+    sub = 4
+    offsets = (np.arange(sub, dtype=np.float64) + 0.5) / sub
+    px_1d = np.clip((np.arange(gw, dtype=np.float64)[:, None] + offsets[None, :]) * cell_tiles,
+                    0.0, max(0.0, proj.width - 1e-6)).ravel()
+    py_1d = np.clip((np.arange(gh, dtype=np.float64)[:, None] + offsets[None, :]) * cell_tiles,
+                    0.0, max(0.0, proj.height - 1e-6)).ravel()
+    px_grid, py_grid = np.meshgrid(px_1d, py_1d)
+    lats, lons = proj.to_latlon_many(px_grid, py_grid)
+
+    wc_rows = np.clip(((ext_n - lats) / lat_span * h).astype(np.int64), 0, h - 1)
+    wc_cols = np.clip(((lons - ext_w) / lon_span * w).astype(np.int64), 0, w - 1)
+    sampled = arr[wc_rows, wc_cols].reshape(gh, sub, gw, sub)
+
+    built = (sampled == _WC_BUILT).mean(axis=(1, 3))
+    veg = np.isin(sampled, _WC_VEG_CROP).mean(axis=(1, 3))
     return built, veg
 
 
@@ -376,7 +402,7 @@ def _extract_cell_features(
     topo_total = intersections + dead_ends
     dead_end_ratio = np.where(topo_total > 0, dead_ends / np.maximum(1, topo_total), 0.0)
 
-    wc = _sample_worldcover_cells(worldcover_grid, gw, gh)
+    wc = _sample_worldcover_cells(worldcover_grid, proj, gw, gh, cell_tiles)
     if wc is not None:
         wc_built, wc_veg_crop = wc
     else:
@@ -570,6 +596,7 @@ def _polygonize_zones(
     proj: Projector,
     cell_tiles: float,
     min_patch_cells: int,
+    clip_poly=None,
 ) -> list[dict]:
     """Convert contiguous non-baseline regions into simplified WGS84 override zones.
 
@@ -627,6 +654,8 @@ def _polygonize_zones(
             for r, c in cells
         ]
         merged = unary_union(cell_boxes)
+        if clip_poly is not None and not clip_poly.is_empty:
+            merged = merged.intersection(clip_poly)
         for part in parts(merged):
             _emit(Polygon(part.exterior), cls_name, diff)
             # Check if this polygon encloses a baseline hole large enough to restore.
@@ -660,7 +689,8 @@ def classify_features(
     gw = max(1, int(math.ceil(proj.width / cell_tiles)))
     gh = max(1, int(math.ceil(proj.height / cell_tiles)))
 
-    active = _active_cell_mask(proj, gw, gh, cell_tiles, shape)
+    clip_poly = _clip_polygon(proj, shape)
+    active = _active_cell_mask(proj, gw, gh, cell_tiles, clip_poly)
     cell_feats = _extract_cell_features(
         features, proj, gw, gh, cell_tiles, worldcover_grid=worldcover_grid
     )
@@ -683,7 +713,8 @@ def classify_features(
     }
 
     auto_zones = _polygonize_zones(
-        cleaned_grid, active, baseline_id, proj, cell_tiles, effective_min_patch
+        cleaned_grid, active, baseline_id, proj, cell_tiles, effective_min_patch,
+        clip_poly=clip_poly,
     )
 
     return ClassificationResult(

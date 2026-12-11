@@ -218,15 +218,35 @@ class SpatialClassifier(unittest.TestCase):
         self.assertEqual(noise_here.spawn_density, PRESETS["rural"].spawn_density)
 
     def test_rotated_map_round_trips_through_zoning(self):
-        proj, feats, _bbox = _build_multi_zone_scene(rotation=30.0)
+        # Larger box so both 3x3 patches sit comfortably inside the drawn bbox
+        # even after rotating the canvas 30 degrees.
+        south, west, north, east = 40.0, -75.0, 40.036, -74.955
+        proj = Projector.build(south, west, north, east, meters_per_tile=1.0, rotation=30.0)
+        mid_cx = (proj.width // 300) // 2
+        mid_cy = (proj.height // 300) // 2
+        feats: list[OSMFeature] = []
+        oid = 1
+        # 3x3 city core centered near (mid_cx - 2, mid_cy - 2)
+        for cy in range(mid_cy - 3, mid_cy):
+            for cx in range(mid_cx - 3, mid_cx):
+                feats.extend(_populate_city_cell(proj, cx, cy, 300, oid))
+                oid += 200
+        # 3x3 suburb patch centered near (mid_cx + 2, mid_cy + 2)
+        for cy in range(mid_cy + 1, mid_cy + 4):
+            for cx in range(mid_cx + 1, mid_cx + 4):
+                feats.extend(_populate_suburb_cell(proj, cx, cy, 300, oid))
+                oid += 200
         result = classify.classify_features(feats, proj, cell_size_m=300.0, min_patch_cells=4)
         self.assertEqual(result.baseline, "rural")
         zoning = zones.Zoning.build(result.zones, proj, PRESETS[result.baseline])
-        # City core center in rotated tile space
-        self.assertEqual(zoning.settings_at(750, 750).spawn_density, PRESETS["city"].spawn_density)
-        # Suburb center in rotated tile space
+        city_px = ((mid_cx - 2) + 0.5) * 300.0
+        city_py = ((mid_cy - 2) + 0.5) * 300.0
+        sub_px = ((mid_cx + 2) + 0.5) * 300.0
+        sub_py = ((mid_cy + 2) + 0.5) * 300.0
+        self.assertEqual(zoning.settings_at(city_px, city_py).spawn_density,
+                         PRESETS["city"].spawn_density)
         self.assertAlmostEqual(
-            zoning.settings_at(1950, 1950).apartment_chance,
+            zoning.settings_at(sub_px, sub_py).apartment_chance,
             PRESETS["suburb"].apartment_chance,
         )
 
@@ -245,6 +265,48 @@ class SpatialClassifier(unittest.TestCase):
         self.assertEqual(result.baseline, "rural")
         self.assertTrue(len(result.zones) >= 1)
         self.assertTrue(any(z["preset"] in ("city", "town", "suburb") for z in result.zones))
+
+    def test_worldcover_rotated_map_aligns_to_true_latlon(self):
+        # On a 40-degree rotated map, a north-up WorldCover built-up patch at a
+        # known (lat, lon) in the NE quadrant must produce a zone covering that
+        # exact (lat, lon), not rotated away by 40 degrees.
+        south, west, north, east = 40.0, -75.0, 40.036, -74.955
+        proj = Projector.build(south, west, north, east, meters_per_tile=1.0, rotation=-40.0)
+        ext_s, ext_w, ext_n, ext_e = proj.latlon_bbox()
+        wc_h, wc_w = 120, 120
+        wc = np.full((wc_h, wc_w), 30, dtype=np.uint8)
+        # Put a ~1.2 km x 1.2 km built-up patch around (40.026, -74.968) inside bbox
+        t_lat, t_lon = 40.026, -74.968
+        lats = np.linspace(ext_n, ext_s, wc_h)
+        lons = np.linspace(ext_w, ext_e, wc_w)
+        patch = (np.abs(lats[:, None] - t_lat) <= 0.006) & (np.abs(lons[None, :] - t_lon) <= 0.007)
+        wc[patch] = 50
+
+        result = classify.classify_features([], proj, worldcover_grid=wc,
+                                            cell_size_m=300.0, min_patch_cells=4)
+        self.assertEqual(result.baseline, "rural")
+        zoning = zones.Zoning.build(result.zones, proj, PRESETS[result.baseline])
+        tx, ty = proj.to_px(t_lat, t_lon)
+        self.assertNotEqual(zoning.settings_at(tx, ty).spawn_density,
+                            PRESETS["rural"].spawn_density)
+
+    def test_rotated_map_clips_zones_to_drawn_bbox(self):
+        south, west, north, east = 40.0, -75.0, 40.023, -74.969
+        proj = Projector.build(south, west, north, east, meters_per_tile=1.0, rotation=-43.0)
+        # Fill entire rotated WorldCover extent with built-up except a corner
+        wc = np.full((80, 80), 50, dtype=np.uint8)
+        wc[:20, :20] = 30
+        result = classify.classify_features([], proj, worldcover_grid=wc,
+                                            cell_size_m=300.0, min_patch_cells=4)
+        # Every emitted zone vertex should stay close to the drawn bbox (within 1 cell margin)
+        lat_margin = 0.004
+        lon_margin = 0.005
+        for z in result.zones:
+            for lon, lat in z["ring"]:
+                self.assertGreaterEqual(lat, south - lat_margin)
+                self.assertLessEqual(lat, north + lat_margin)
+                self.assertGreaterEqual(lon, west - lon_margin)
+                self.assertLessEqual(lon, east + lon_margin)
 
     def test_town_class_distinguished_from_suburb(self):
         south, west, north, east = 40.0, -75.0, 40.023, -74.969
