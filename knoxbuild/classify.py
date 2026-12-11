@@ -82,23 +82,23 @@ _COMMERCIAL_AMENITIES = frozenset({
 _WC_BUILT = 50
 _WC_VEG_CROP = (10, 20, 30, 40)
 
-# Morphological classification thresholds.
+# Morphological & POI classification thresholds.
 CITY_BAR = 0.22
 CITY_BAR_VERTICAL = 0.14
 CITY_LEVELS_P75 = 3.5
 CITY_INTERSECTIONS_KM2 = 60.0
-CITY_WC_BUILT = 0.68
-CITY_WC_BUILT_DENSE_STREETS = 0.50
+CITY_POI_DENSITY_KM2 = 200.0
 
 TOWN_BAR = 0.08
 TOWN_COMMERCIAL_RATIO = 0.18
 TOWN_LEVELS_P75 = 2.0
 TOWN_INTERSECTIONS_KM2 = 30.0
 TOWN_DEAD_END_MAX = 0.38
-TOWN_WC_BUILT = 0.35
+TOWN_POI_DENSITY_KM2 = 40.0
 
 SUBURB_BAR = 0.025
 SUBURB_WC_BUILT = 0.15
+SUBURB_POI_DENSITY_KM2 = 15.0
 
 _NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
@@ -408,6 +408,7 @@ def _extract_cell_features(
         commercial_entities / np.maximum(1, total_entities),
         0.0,
     )
+    poi_density_km2 = commercial_entities / max(1e-6, cell_area_km2)
     intersection_density_km2 = intersections / max(1e-6, cell_area_km2)
     topo_total = intersections + dead_ends
     dead_end_ratio = np.where(topo_total > 0, dead_ends / np.maximum(1, topo_total), 0.0)
@@ -423,6 +424,7 @@ def _extract_cell_features(
         "bar": bar,
         "levels_p75": levels_p75,
         "commercial_ratio": commercial_ratio,
+        "poi_density_km2": poi_density_km2,
         "intersection_density_km2": intersection_density_km2,
         "dead_end_ratio": dead_end_ratio,
         "wc_built": wc_built,
@@ -432,33 +434,50 @@ def _extract_cell_features(
 
 
 def _classify_unit(
-    b: float, lv: float, cm: float, ix: float, de: float, wb: float, has_wc: bool
+    b: float,
+    lv: float,
+    cm: float,
+    ix: float,
+    de: float,
+    wb: float,
+    has_wc: bool,
+    poi_km2: float = 0.0,
 ) -> int:
-    """Classify a single spatial unit (grid cell or natural block) into 0..3."""
-    if b >= 0.01:
-        if (b >= CITY_BAR
-                or (b >= CITY_BAR_VERTICAL and lv >= CITY_LEVELS_P75)
-                or (b >= CITY_BAR_VERTICAL and cm >= 0.30 and ix >= CITY_INTERSECTIONS_KM2)):
-            return CLASS_TO_ID["city"]
-        if (b >= TOWN_BAR and (
-                cm >= TOWN_COMMERCIAL_RATIO
-                or lv >= TOWN_LEVELS_P75
-                or (ix >= TOWN_INTERSECTIONS_KM2 and de <= TOWN_DEAD_END_MAX))):
-            return CLASS_TO_ID["town"]
-        if b >= SUBURB_BAR or (has_wc and wb >= SUBURB_WC_BUILT):
-            return CLASS_TO_ID["suburb"]
+    """Classify a single spatial unit (grid cell or natural block) into 0..3.
+
+    Combines OSM building morphology, commercial/POI density (which stays
+    reliable even where OSM building footprints are sparse), street topology,
+    and ESA WorldCover built-up fraction (which separates built-up vs rural
+    without falsely promoting unmapped suburbs to city).
+    """
+    is_built = (
+        b >= SUBURB_BAR
+        or (has_wc and wb >= SUBURB_WC_BUILT)
+        or poi_km2 >= SUBURB_POI_DENSITY_KM2
+        or ix >= TOWN_INTERSECTIONS_KM2
+    )
+    if not is_built:
         return CLASS_TO_ID["rural"]
 
-    if has_wc and wb >= SUBURB_WC_BUILT:
-        if wb >= CITY_WC_BUILT or (wb >= CITY_WC_BUILT_DENSE_STREETS
-                                   and ix >= CITY_INTERSECTIONS_KM2):
-            return CLASS_TO_ID["city"]
-        if wb >= TOWN_WC_BUILT and ix >= TOWN_INTERSECTIONS_KM2 and de <= TOWN_DEAD_END_MAX:
-            return CLASS_TO_ID["town"]
-        return CLASS_TO_ID["suburb"]
-    if ix >= TOWN_INTERSECTIONS_KM2:
-        return CLASS_TO_ID["suburb"]
-    return CLASS_TO_ID["rural"]
+    # Dense urban core: strong building coverage, verticality, or dense commercial POIs.
+    if (b >= CITY_BAR
+            or (b >= CITY_BAR_VERTICAL and lv >= CITY_LEVELS_P75)
+            or (b >= CITY_BAR_VERTICAL and cm >= 0.30 and ix >= CITY_INTERSECTIONS_KM2)
+            or (lv >= 4.0 and (b >= 0.06 or (has_wc and wb >= 0.60)))
+            or (poi_km2 >= CITY_POI_DENSITY_KM2
+                and (not has_wc or wb >= 0.45 or b >= 0.015 or ix >= 40.0))):
+        return CLASS_TO_ID["city"]
+
+    # Mixed-use town / secondary commercial corridor.
+    if ((b >= TOWN_BAR and (
+            cm >= TOWN_COMMERCIAL_RATIO
+            or lv >= TOWN_LEVELS_P75
+            or (ix >= TOWN_INTERSECTIONS_KM2 and de <= TOWN_DEAD_END_MAX)))
+            or (poi_km2 >= TOWN_POI_DENSITY_KM2
+                and (not has_wc or wb >= 0.30 or b >= 0.01 or ix >= 25.0))):
+        return CLASS_TO_ID["town"]
+
+    return CLASS_TO_ID["suburb"]
 
 
 def _classify_grid(feats: dict[str, np.ndarray]) -> np.ndarray:
@@ -466,6 +485,7 @@ def _classify_grid(feats: dict[str, np.ndarray]) -> np.ndarray:
     bar = feats["bar"]
     levels = feats["levels_p75"]
     comm = feats["commercial_ratio"]
+    poi = feats["poi_density_km2"]
     isect = feats["intersection_density_km2"]
     dead = feats["dead_end_ratio"]
     wc_built = feats["wc_built"]
@@ -479,7 +499,7 @@ def _classify_grid(feats: dict[str, np.ndarray]) -> np.ndarray:
             grid[r, c] = _classify_unit(
                 float(bar[r, c]), float(levels[r, c]), float(comm[r, c]),
                 float(isect[r, c]), float(dead[r, c]), float(wc_built[r, c]),
-                has_wc,
+                has_wc, float(poi[r, c]),
             )
 
     return grid
@@ -1019,6 +1039,7 @@ def _classify_natural_blocks(
         dtype=np.float64,
     )
     comm_ratio = np.where(total_entities > 0, commercial_entities / np.maximum(1, total_entities), 0.0)
+    poi_km2 = commercial_entities / np.maximum(1e-6, block_area_km2)
     isect_km2 = intersections / np.maximum(1e-6, block_area_km2)
     topo_total = intersections + dead_ends
     dead_ratio = np.where(topo_total > 0, dead_ends / np.maximum(1, topo_total), 0.0)
@@ -1031,7 +1052,7 @@ def _classify_natural_blocks(
     labels = np.array([
         _classify_unit(float(bar[i]), float(levels_p75[i]), float(comm_ratio[i]),
                        float(isect_km2[i]), float(dead_ratio[i]),
-                       float(wc_built[i]), has_wc)
+                       float(wc_built[i]), has_wc, float(poi_km2[i]))
         for i in range(n)
     ], dtype=np.uint8)
 

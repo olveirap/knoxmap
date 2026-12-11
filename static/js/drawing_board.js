@@ -1448,6 +1448,11 @@ document.getElementById('zoneSave').addEventListener('click', async () => {
   }
 });
 
+const ZONE_GRANULARITY = {
+  fine: { cellSizeM: 150, minPatchCells: 2 },
+  medium: { cellSizeM: 300, minPatchCells: 4 },
+  coarse: { cellSizeM: 500, minPatchCells: 6 },
+};
 const zoneClassifyBtn = document.getElementById('zoneClassify');
 if (zoneClassifyBtn) {
   zoneClassifyBtn.addEventListener('click', async () => {
@@ -1456,13 +1461,19 @@ if (zoneClassifyBtn) {
       zoneNote('Open or generate a map first before auto-classifying zones.');
       return;
     }
+    const granSel = document.getElementById('zoneGranularity');
+    const gran = ZONE_GRANULARITY[(granSel && granSel.value) || 'medium'] || ZONE_GRANULARITY.medium;
     zoneClassifyBtn.disabled = true;
     zoneNote('Classifying neighborhoods from cached map data...');
     try {
       const res = await fetch(`/api/zones/${encodeURIComponent(openedMap.mapName)}/classify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ applyBaseline: false }),
+        body: JSON.stringify({
+          applyBaseline: false,
+          cellSizeM: gran.cellSizeM,
+          minPatchCells: gran.minPatchCells,
+        }),
       });
       const out = await res.json();
       if (!res.ok) throw apiError(out, res);

@@ -363,6 +363,50 @@ class SpatialClassifier(unittest.TestCase):
                     break
         self.assertTrue(has_diagonal_edge, "Expected city zone boundary to follow diagonal road")
 
+    def test_sparse_osm_buildings_city_center_classified_by_poi_density_not_suburb(self):
+        # Replicates partially-mapped OSM regions (e.g. Moreno, Buenos Aires):
+        # - Entire area is 85% WorldCover built-up (suburbs + city center).
+        # - Suburbs have 0 OSM buildings and 0 POIs -> must be 'suburb' (NOT 'city').
+        # - City center has sparse OSM buildings (bar ~ 0.02-0.03) but dense
+        #   commercial POIs (> 300/km2) -> must be 'city' (NOT demoted to 'suburb').
+        south, west, north, east = 40.0, -75.0, 40.023, -74.969
+        proj = Projector.build(south, west, north, east, meters_per_tile=1.0)
+        wc = np.full((60, 60), 50, dtype=np.uint8)  # 100% WorldCover built-up
+
+        feats: list[OSMFeature] = []
+        oid = 1
+        # Put a 3x3 city center (cells 3..5, 3..5 -> tiles 900..1800) with only
+        # 2 small buildings per cell (bar ~ 0.015) + 35 shops/POIs per cell (~390/km2)
+        for cy in range(3, 6):
+            for cx in range(3, 6):
+                ox, oy = cx * 300, cy * 300
+                feats.append(_make_rect_building(proj, ox + 30, oy + 30, 25, 25, osm_id=oid))
+                oid += 1
+                feats.append(_make_rect_building(proj, ox + 180, oy + 180, 25, 25, osm_id=oid))
+                oid += 1
+                for k in range(35):
+                    px = ox + 20 + (k % 7) * 38
+                    py = oy + 20 + (k // 7) * 52
+                    lat, lon = proj.to_latlon(px, py)
+                    feats.append(OSMFeature(
+                        osm_id=oid, kind="node",
+                        tags={"shop": "convenience", "name": f"Shop {oid}"},
+                        geometry=[(lat, lon)],
+                    ))
+                    oid += 1
+
+        result = classify.classify_features(
+            feats, proj, worldcover_grid=wc, cell_size_m=300.0, min_patch_cells=4
+        )
+        self.assertEqual(result.baseline, "suburb")
+        zoning = zones.Zoning.build(result.zones, proj, PRESETS[result.baseline])
+        # Center of city core (tile 1350, 1350) -> city
+        self.assertEqual(zoning.settings_at(1350, 1350).spawn_density,
+                         PRESETS["city"].spawn_density)
+        # Unmapped built-up suburb (tile 450, 450) -> suburb baseline
+        self.assertEqual(zoning.settings_at(450, 450).spawn_density,
+                         PRESETS["suburb"].spawn_density)
+
 
 class IncrementalMapClassification(unittest.TestCase):
     def _create_built_map(self, root: str, name: str = "test_town"):

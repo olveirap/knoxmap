@@ -384,6 +384,12 @@
         <div class="sketch-actions">
           <button type="button" id="zoneDraw" class="btn ws-clip">Draw a zone</button>
           <button type="button" id="zoneClassify" class="btn ws-clip">Auto-classify</button>
+          <select id="zoneGranularity" class="btn btn-small" aria-label="Auto-classify granularity"
+                  title="Detail level for auto-classified zones (Fine keeps smaller town centers; Coarse merges broader districts)">
+            <option value="fine">Fine</option>
+            <option value="medium" selected>Medium</option>
+            <option value="coarse">Coarse</option>
+          </select>
           <button type="button" id="zoneSave" class="btn ws-clip" disabled>Save zones</button>
         </div>
         <div id="zoneTools" class="sketch-actions"></div>
