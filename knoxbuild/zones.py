@@ -28,7 +28,7 @@ from shapely import STRtree
 from shapely.geometry import Point, Polygon
 
 from .areas import parts
-from .settings import LIMITS, Settings
+from .settings import LIMITS, PRESETS, Settings
 
 # What a zone may say about itself. These are the settings whose answer can
 # honestly differ between two parts of one town; the rest decide what the map
@@ -62,6 +62,11 @@ STYLE_KEY = "wall_style"
 # is laid out by the generator as usual, because a town with holes in it where
 # no preset fitted is worse than one with generated houses among the built.
 PRESETS_KEY = "presets"
+# Provenance metadata for automatically classified zones ("auto") and the
+# preset name they were derived from, so re-running auto-classification can
+# replace previous auto zones without deleting manually drawn user overrides.
+SOURCE_KEY = "source"
+PRESET_KEY = "preset"
 
 
 def overridable() -> list[dict]:
@@ -128,6 +133,12 @@ def clean(raw) -> list[dict]:
             names = [str(n).strip()[:60] for n in chosen if str(n).strip()]
             if names:
                 zone[PRESETS_KEY] = names[:200]
+        source = item.get(SOURCE_KEY)
+        if isinstance(source, str) and source.strip():
+            zone[SOURCE_KEY] = source.strip()[:20]
+        preset = item.get(PRESET_KEY)
+        if isinstance(preset, str) and preset.strip().lower() in PRESETS:
+            zone[PRESET_KEY] = preset.strip().lower()
         out.append(zone)
     return out
 

@@ -86,6 +86,32 @@ def stamp(map_dir: str, stage: str, version: str | None = None,
         pass          # a map whose stamp cannot be written still works
 
 
+def invalidate(map_dir: str, from_stage: str) -> list[str]:
+    """Clear `from_stage` and every later stage from knoxmap_map.json.
+
+    Returns the list of stages in STAGES from `from_stage` onward. Earlier
+    stages (e.g. `generate` when only zones changed) remain stamped so they
+    do not need to re-run.
+    """
+    if from_stage not in STAGES:
+        raise ValueError(f"Unknown stage: {from_stage}")
+    affected = list(STAGES[STAGES.index(from_stage):])
+    state = read(map_dir)
+    stages = state.get("stages")
+    if isinstance(stages, dict):
+        changed = False
+        for stage in affected:
+            if stage in stages:
+                stages.pop(stage, None)
+                changed = True
+        if changed:
+            try:
+                knoxfiles.write(_path(map_dir), state, indent=2)
+            except OSError:
+                pass
+    return affected
+
+
 def took(map_dir: str, stage: str) -> float | None:
     """How long this map's last run of `stage` took, or None if it was not timed.
 

@@ -259,6 +259,45 @@ def api_zones(name: str):
     return jsonify({"zones": kept, "saved": len(kept)})
 
 
+@bp.route("/api/zones/<name>/classify", methods=["POST"])
+def api_zones_classify(name: str):
+    """Auto-classify neighborhood presets (City/Town/Suburb/Rural) as override zones.
+
+    Uses the map's cached OSM extract and cached ESA WorldCover tiles on disk
+    with zero network calls, preserving manually drawn zones and invalidating
+    only the affected downstream pipeline stages.
+    """
+    from knoxbuild import classify as C
+
+    map_dir = _map_dir(name)
+    if map_dir is None:
+        return jsonify({"error": "Bad map name."}), 400
+    body = _json_body()
+    body = body if isinstance(body, dict) else {}
+    apply_baseline = bool(body.get("applyBaseline", False))
+    try:
+        cell_size_m = float(body.get("cellSizeM", 300.0))
+        min_patch = int(body.get("minPatchCells", 4))
+    except (TypeError, ValueError):
+        return jsonify({"error": "cellSizeM and minPatchCells must be numbers."}), 400
+    try:
+        out = C.classify_map_dir(
+            str(map_dir),
+            map_dir.name,
+            cell_size_m=cell_size_m,
+            min_patch_cells=min_patch,
+            save=True,
+            apply_baseline=apply_baseline,
+        )
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except OSError as exc:
+        return failed(f"Auto-classification could not be saved: {exc}", 500, exc)
+    return jsonify(out)
+
+
 @bp.route("/api/sketch/<name>", methods=["GET", "POST"])
 def api_sketch(name: str):
     map_dir = _map_dir(name)

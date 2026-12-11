@@ -1264,10 +1264,11 @@ function drawZoneEditor() {
   box.querySelectorAll('.zone-setting').forEach(wireSettingInfo);
 
   document.getElementById('zoneName').addEventListener('input', ev => {
-    zone.name = ev.target.value; zoneDirty(true); drawZoneList();
+    zone.name = ev.target.value; delete zone.source; zoneDirty(true); drawZoneList();
   });
   document.getElementById('zoneStyle').addEventListener('change', ev => {
     zone.wall_style = ev.target.value || undefined;
+    delete zone.source;
     zoneDirty(true); drawZoneList();
   });
   for (const tick of box.querySelectorAll('[data-building-preset]')) {
@@ -1277,6 +1278,7 @@ function drawZoneEditor() {
       if (ev.target.checked) have.add(name); else have.delete(name);
       zone.presets = [...have];
       if (!zone.presets.length) delete zone.presets;
+      delete zone.source;
       zoneDirty(true);
       drawZoneList();
     });
@@ -1287,6 +1289,7 @@ function drawZoneEditor() {
       const key = ev.target.dataset.zoneKey;
       if (ev.target.value.trim() === '') delete zone.settings[key];
       else zone.settings[key] = parseFloat(ev.target.value);
+      delete zone.source;
       ev.target.classList.toggle('zone-set', zone.settings[key] !== undefined);
       zoneDirty(true);
       drawZoneList();
@@ -1369,7 +1372,8 @@ async function loadZones(mapName) {
           kind: 'zone',
           layer: L.polygon(z.ring.map(([lon, lat]) => [lat, lon])),
           meta: { name: z.name, settings: z.settings || {},
-                  wall_style: z.wall_style, presets: z.presets },
+                  wall_style: z.wall_style, presets: z.presets,
+                  source: z.source, preset: z.preset },
         });
       }
     } catch { /* a map with no zones simply has none */ }
@@ -1428,7 +1432,8 @@ document.getElementById('zoneSave').addEventListener('click', async () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ zones: zoneList.map(z => ({
         name: z.name, ring: z.ring, settings: z.settings,
-        wall_style: z.wall_style, presets: z.presets })) }),
+        wall_style: z.wall_style, presets: z.presets,
+        source: z.source, preset: z.preset })) }),
     });
     const out = await res.json();
     if (!res.ok) throw apiError(out, res);
@@ -1442,6 +1447,41 @@ document.getElementById('zoneSave').addEventListener('click', async () => {
     if (openedMap === target) zoneNote(err.message);
   }
 });
+
+const zoneClassifyBtn = document.getElementById('zoneClassify');
+if (zoneClassifyBtn) {
+  zoneClassifyBtn.addEventListener('click', async () => {
+    const target = openedMap;
+    if (!target) {
+      zoneNote('Open or generate a map first before auto-classifying zones.');
+      return;
+    }
+    zoneClassifyBtn.disabled = true;
+    zoneNote('Classifying neighborhoods from cached map data...');
+    try {
+      const res = await fetch(`/api/zones/${encodeURIComponent(openedMap.mapName)}/classify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ applyBaseline: false }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw apiError(out, res);
+      if (openedMap !== target) return;
+      await loadZones(openedMap.mapName);
+      const stages = (out.stagesNeeded || []).join(' → ');
+      zoneNote(`Baseline: ${out.baseline}. ${out.autoCount} auto zone`
+        + `${out.autoCount === 1 ? '' : 's'} generated`
+        + `${out.manualCount ? ` (${out.manualCount} manual kept)` : ''}. `
+        + `Next: ${stages || 'build'}.`);
+      fx.toast('ok', 'Zones classified',
+               `${openedMap.mapName}: baseline ${out.baseline}, ${out.autoCount} override zone${out.autoCount === 1 ? '' : 's'}.`);
+    } catch (err) {
+      if (openedMap === target) zoneNote(err.message);
+    } finally {
+      zoneClassifyBtn.disabled = false;
+    }
+  });
+}
 
 loadZoneMeta();
 

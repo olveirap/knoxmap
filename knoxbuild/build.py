@@ -2964,6 +2964,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="skip footprints larger than this many tiles")
     ap.add_argument("--preset", choices=sorted(PRESETS),
                     help="suburb / town / city / rural")
+    ap.add_argument("--auto-classify", action="store_true",
+                    help="auto-classify neighborhood presets as override zones "
+                         "from cached OSM/WorldCover before building")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override one setting, repeatable "
                          "(e.g. --set max_levels=12)")
@@ -2991,6 +2994,16 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--set wants KEY=VALUE, got {item!r}")
         base[key.strip()] = value.strip()
     settings = Settings.from_dict(base)
+    if args.auto_classify:
+        from . import classify as _classify
+        cls_out = _classify.classify_map_dir(
+            args.output_dir,
+            save=True,
+            apply_baseline=False,
+        )
+        print(f"auto-classify         : baseline={cls_out['baseline']}, "
+              f"{cls_out['autoCount']} auto zones "
+              f"({cls_out['manualCount']} manual preserved)")
     return build(args.output_dir, seed=args.seed,
                  min_size=args.min_size, max_size=args.max_size,
                  settings=settings)

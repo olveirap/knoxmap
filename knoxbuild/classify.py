@@ -1,0 +1,904 @@
+"""Automatic spatial classification of neighborhood presets (City, Town, Suburb, Rural).
+
+Analyzes a map's cached OSM geometry (buildings, POIs, street network) and
+optional cached ESA WorldCover raster on a metric analysis grid (default 300 m,
+aligned to Project Zomboid's 300-tile cell scale). Selects the area-dominant
+global baseline preset and emits editable, simplified override polygons in
+`<map_name>_zones.json` for sub-regions that deviate from that baseline.
+
+Designed to run both standalone (CLI / API) and incrementally on already-built
+maps in `output/<map>/` with zero network calls, preserving manually drawn
+user zones and invalidating only the affected downstream pipeline stages.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+from collections import Counter, deque
+from dataclasses import dataclass, replace
+from typing import Sequence
+
+import numpy as np
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
+
+import knoxfiles
+from generator import osm
+from generator.rendering.projection import Projector
+
+from . import mapstate, zones
+from .areas import parts
+from .settings import PRESETS, Settings
+
+# Ordered class indices used internally on the 2D classification grid.
+CLASS_NAMES = ("rural", "suburb", "town", "city")
+CLASS_TO_ID = {name: idx for idx, name in enumerate(CLASS_NAMES)}
+CLASS_LABELS = {"city": "City", "town": "Town", "suburb": "Suburb", "rural": "Rural"}
+
+# Preset knobs that actually vary across PRESETS (all are in zones.OVERRIDABLE).
+_PRESET_KNOBS = tuple(
+    key for key in zones.OVERRIDABLE
+    if len({getattr(p, key) for p in PRESETS.values()}) > 1
+)
+
+# Terrain-stage knobs whose change requires re-running Generate map.
+_RENDER_PRESET_KNOBS = frozenset({"tree_density"})
+
+# Drivable street highway types for street-topology metrics.
+_STREET_HIGHWAYS = frozenset({
+    "motorway", "trunk", "primary", "secondary", "tertiary",
+    "unclassified", "residential", "living_street", "road",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link",
+    "tertiary_link",
+})
+
+# Building / amenity / landuse tags indicating commercial, civic, or urban POI activity.
+_COMMERCIAL_BUILDINGS = frozenset({
+    "commercial", "retail", "office", "supermarket", "hotel", "civic",
+    "public", "hospital", "university", "college", "department_store",
+    "mall", "kiosk", "train_station", "transportation", "cinema", "theatre",
+})
+_COMMERCIAL_AMENITIES = frozenset({
+    "restaurant", "cafe", "bar", "pub", "fast_food", "bank", "pharmacy",
+    "hospital", "clinic", "cinema", "theatre", "marketplace", "post_office",
+    "townhall", "courthouse", "police", "fire_station", "library",
+    "university", "college", "fuel", "nightclub",
+})
+
+# ESA WorldCover 2021 class codes.
+_WC_BUILT = 50
+_WC_VEG_CROP = (10, 20, 30, 40)
+
+# Morphological classification thresholds.
+CITY_BAR = 0.22
+CITY_BAR_VERTICAL = 0.14
+CITY_LEVELS_P75 = 3.5
+CITY_INTERSECTIONS_KM2 = 60.0
+CITY_WC_BUILT = 0.68
+CITY_WC_BUILT_DENSE_STREETS = 0.50
+
+TOWN_BAR = 0.08
+TOWN_COMMERCIAL_RATIO = 0.18
+TOWN_LEVELS_P75 = 2.0
+TOWN_INTERSECTIONS_KM2 = 30.0
+TOWN_DEAD_END_MAX = 0.38
+TOWN_WC_BUILT = 0.35
+
+SUBURB_BAR = 0.025
+SUBURB_WC_BUILT = 0.15
+
+_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
+@dataclass
+class ClassificationResult:
+    """Output of spatial classification on a map's features."""
+    baseline: str
+    zones: list[dict]
+    class_shares: dict[str, float]
+    grid_shape: tuple[int, int]
+    cell_size_m: float
+    used_worldcover: bool
+
+
+def _parse_levels(tags: dict) -> float | None:
+    """Extract storey count from OSM `building:levels` or `height` tags."""
+    raw = tags.get("building:levels")
+    if raw:
+        m = _NUM_RE.search(str(raw))
+        if m:
+            val = float(m.group(0))
+            if 0.5 <= val <= 120.0:
+                return val
+    raw_h = tags.get("height") or tags.get("building:height")
+    if raw_h:
+        m = _NUM_RE.search(str(raw_h))
+        if m:
+            val = float(m.group(0))
+            if 2.0 <= val <= 400.0:
+                return max(1.0, val / 3.2)
+    return None
+
+
+def _is_commercial_or_poi(tags: dict) -> bool:
+    if tags.get("shop") or tags.get("office"):
+        return True
+    if tags.get("building") in _COMMERCIAL_BUILDINGS:
+        return True
+    if tags.get("amenity") in _COMMERCIAL_AMENITIES:
+        return True
+    if tags.get("landuse") in ("commercial", "retail"):
+        return True
+    return False
+
+
+def _project_coords_batch(proj: Projector, lats: np.ndarray,
+                          lons: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized equivalent of Projector.to_px for numpy arrays."""
+    x_m, y_m = proj._transformer.transform(lons, lats)
+    x_m = np.asarray(x_m, dtype=np.float64)
+    y_m = np.asarray(y_m, dtype=np.float64)
+    if proj.rotation:
+        cx = proj.min_x_m + proj.width * proj.meters_per_tile / 2.0
+        cy = proj.min_y_m + proj.height * proj.meters_per_tile / 2.0
+        a = math.radians(proj.rotation)
+        cos_a, sin_a = math.cos(a), math.sin(a)
+        dx = x_m - cx
+        dy = y_m - cy
+        x_m = cx + dx * cos_a - dy * sin_a
+        y_m = cy + dx * sin_a + dy * cos_a
+    px = (x_m - proj.min_x_m) / proj.meters_per_tile
+    py = proj.height - (y_m - proj.min_y_m) / proj.meters_per_tile
+    return px, py
+
+
+def _shoelace_area(xs: np.ndarray, ys: np.ndarray) -> float:
+    if len(xs) < 3:
+        return 0.0
+    return 0.5 * abs(float(np.dot(xs, np.roll(ys, -1)) - np.dot(ys, np.roll(xs, -1))))
+
+
+def _active_cell_mask(proj: Projector, gw: int, gh: int, cell_tiles: float,
+                      shape: dict | None) -> np.ndarray:
+    """Boolean mask of analysis cells inside the map's drawn shape (if any)."""
+    if not isinstance(shape, dict):
+        return np.ones((gh, gw), dtype=bool)
+    gtype = shape.get("type")
+    coords = shape.get("coordinates") or []
+    poly_lists = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
+    if not poly_lists:
+        return np.ones((gh, gw), dtype=bool)
+    shapes = []
+    for poly in poly_lists:
+        if not poly or len(poly[0]) < 3:
+            continue
+        ring = [proj.to_px(lat, lon) for lon, lat in poly[0]]
+        s = Polygon(ring)
+        if not s.is_valid:
+            s = s.buffer(0)
+        shapes.extend(parts(s))
+    if not shapes:
+        return np.ones((gh, gw), dtype=bool)
+    union_shape = unary_union(shapes)
+    mask = np.zeros((gh, gw), dtype=bool)
+    for r in range(gh):
+        y0 = r * cell_tiles
+        y1 = min(proj.height, (r + 1) * cell_tiles)
+        for c in range(gw):
+            x0 = c * cell_tiles
+            x1 = min(proj.width, (c + 1) * cell_tiles)
+            if union_shape.intersects(box(x0, y0, x1, y1)):
+                mask[r, c] = True
+    return mask if mask.any() else np.ones((gh, gw), dtype=bool)
+
+
+def _sample_worldcover_cells(worldcover_grid: np.ndarray | None,
+                             gw: int, gh: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """Aggregate a 2D WorldCover class array into per-cell (built_frac, veg_crop_frac)."""
+    if worldcover_grid is None:
+        return None
+    arr = np.asarray(worldcover_grid)
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    h, w = arr.shape
+    built = np.zeros((gh, gw), dtype=np.float64)
+    veg = np.zeros((gh, gw), dtype=np.float64)
+    y_edges = np.linspace(0, h, gh + 1, dtype=int)
+    x_edges = np.linspace(0, w, gw + 1, dtype=int)
+    is_built = (arr == _WC_BUILT)
+    is_veg = np.isin(arr, _WC_VEG_CROP)
+    for r in range(gh):
+        r0, r1 = y_edges[r], max(y_edges[r] + 1, y_edges[r + 1])
+        r1 = min(h, r1)
+        for c in range(gw):
+            c0, c1 = x_edges[c], max(x_edges[c] + 1, x_edges[c + 1])
+            c1 = min(w, c1)
+            patch_size = (r1 - r0) * (c1 - c0)
+            if patch_size <= 0:
+                continue
+            built[r, c] = float(is_built[r0:r1, c0:c1].sum()) / patch_size
+            veg[r, c] = float(is_veg[r0:r1, c0:c1].sum()) / patch_size
+    return built, veg
+
+
+def _extract_cell_features(
+    features: Sequence[osm.OSMFeature],
+    proj: Projector,
+    gw: int,
+    gh: int,
+    cell_tiles: float,
+    worldcover_grid: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute per-cell morphological, POI, street topology, and raster features."""
+    cell_area_m2 = (cell_tiles * proj.meters_per_tile) ** 2
+    cell_area_km2 = cell_area_m2 / 1_000_000.0
+    m2_per_tile2 = proj.meters_per_tile ** 2
+
+    building_area_m2 = np.zeros((gh, gw), dtype=np.float64)
+    total_entities = np.zeros((gh, gw), dtype=np.int32)
+    commercial_entities = np.zeros((gh, gw), dtype=np.int32)
+    levels_by_cell: list[list[float]] = [[] for _ in range(gh * gw)]
+
+    # Collect building rings and POI nodes for fast batch projection.
+    bldg_rings: list[tuple[list[tuple[float, float]], dict]] = []
+    poi_coords: list[tuple[float, float]] = []
+    road_ways: list[list[tuple[float, float]]] = []
+
+    for feat in features:
+        tags = feat.tags or {}
+        if not tags:
+            continue
+        geom = feat.geometry
+        if not geom:
+            continue
+
+        if tags.get("building") and tags.get("building") != "no":
+            if feat.kind == "way" and len(geom) >= 3:
+                bldg_rings.append((geom, tags))
+            elif feat.kind == "relation":
+                for ring in geom:
+                    if isinstance(ring, list) and len(ring) >= 3:
+                        bldg_rings.append((ring, tags))
+                        break
+            continue
+
+        if tags.get("highway") in _STREET_HIGHWAYS and feat.kind == "way" and len(geom) >= 2:
+            road_ways.append(geom)
+            continue
+
+        if _is_commercial_or_poi(tags):
+            if feat.kind == "node" and len(geom) >= 1:
+                pt = geom[0] if isinstance(geom[0], (list, tuple)) else geom
+                if len(pt) >= 2:
+                    poi_coords.append((float(pt[0]), float(pt[1])))
+            elif feat.kind == "way" and len(geom) >= 1:
+                lat = sum(p[0] for p in geom) / len(geom)
+                lon = sum(p[1] for p in geom) / len(geom)
+                poi_coords.append((lat, lon))
+
+    # --- 1. Buildings: area, verticality, commercial ratio ---
+    if bldg_rings:
+        lengths = [len(ring) for ring, _ in bldg_rings]
+        total_pts = sum(lengths)
+        all_lats = np.empty(total_pts, dtype=np.float64)
+        all_lons = np.empty(total_pts, dtype=np.float64)
+        idx = 0
+        for ring, _ in bldg_rings:
+            n = len(ring)
+            for k, pt in enumerate(ring):
+                all_lats[idx + k] = pt[0]
+                all_lons[idx + k] = pt[1]
+            idx += n
+        all_px, all_py = _project_coords_batch(proj, all_lats, all_lons)
+
+        idx = 0
+        for (ring, tags), n in zip(bldg_rings, lengths):
+            xs = all_px[idx:idx + n]
+            ys = all_py[idx:idx + n]
+            idx += n
+            cx = float(xs.mean())
+            cy = float(ys.mean())
+            if not (0.0 <= cx < proj.width and 0.0 <= cy < proj.height):
+                continue
+            col = min(gw - 1, max(0, int(cx / cell_tiles)))
+            row = min(gh - 1, max(0, int(cy / cell_tiles)))
+            area_m2 = _shoelace_area(xs, ys) * m2_per_tile2
+            # Cap single building contribution to cell area to guard against bad OSM polygons
+            building_area_m2[row, col] += min(area_m2, cell_area_m2)
+            total_entities[row, col] += 1
+            if _is_commercial_or_poi(tags):
+                commercial_entities[row, col] += 1
+            lvl = _parse_levels(tags)
+            if lvl is not None:
+                levels_by_cell[row * gw + col].append(lvl)
+
+    # --- 2. Standalone commercial/amenity POIs ---
+    if poi_coords:
+        poi_lats = np.array([p[0] for p in poi_coords], dtype=np.float64)
+        poi_lons = np.array([p[1] for p in poi_coords], dtype=np.float64)
+        ppx, ppy = _project_coords_batch(proj, poi_lats, poi_lons)
+        valid = (ppx >= 0.0) & (ppx < proj.width) & (ppy >= 0.0) & (ppy < proj.height)
+        cols = np.clip((ppx[valid] / cell_tiles).astype(np.int32), 0, gw - 1)
+        rows = np.clip((ppy[valid] / cell_tiles).astype(np.int32), 0, gh - 1)
+        np.add.at(total_entities, (rows, cols), 1)
+        np.add.at(commercial_entities, (rows, cols), 1)
+
+    # --- 3. Street topology: intersection density & dead-end ratio ---
+    intersections = np.zeros((gh, gw), dtype=np.int32)
+    dead_ends = np.zeros((gh, gw), dtype=np.int32)
+    if road_ways:
+        # Build quantized node adjacency (degree) in geographic coords (~1.1 m precision).
+        neighbors: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        for way in road_ways:
+            prev_key = None
+            for pt in way:
+                key = (round(pt[0] * 100000), round(pt[1] * 100000))
+                if prev_key is not None and key != prev_key:
+                    neighbors.setdefault(prev_key, set()).add(key)
+                    neighbors.setdefault(key, set()).add(prev_key)
+                prev_key = key
+        # Project only nodes with degree == 1 (dead ends) or degree >= 3 (intersections).
+        special_keys = [k for k, nbrs in neighbors.items() if len(nbrs) == 1 or len(nbrs) >= 3]
+        if special_keys:
+            n_lats = np.array([k[0] / 100000.0 for k in special_keys], dtype=np.float64)
+            n_lons = np.array([k[1] / 100000.0 for k in special_keys], dtype=np.float64)
+            npx, npy = _project_coords_batch(proj, n_lats, n_lons)
+            edge_margin = 20.0 / proj.meters_per_tile
+            for k, px, py in zip(special_keys, npx, npy):
+                if not (0.0 <= px < proj.width and 0.0 <= py < proj.height):
+                    continue
+                col = min(gw - 1, max(0, int(px / cell_tiles)))
+                row = min(gh - 1, max(0, int(py / cell_tiles)))
+                deg = len(neighbors[k])
+                if deg >= 3:
+                    intersections[row, col] += 1
+                elif deg == 1:
+                    # Exclude nodes near map edges (clipped ways are not cul-de-sacs).
+                    if (edge_margin < px < proj.width - edge_margin
+                            and edge_margin < py < proj.height - edge_margin):
+                        dead_ends[row, col] += 1
+
+    # --- 4. Aggregate derived grids ---
+    bar = np.clip(building_area_m2 / max(1.0, cell_area_m2), 0.0, 1.0)
+    levels_p75 = np.zeros((gh, gw), dtype=np.float64)
+    for idx, lvls in enumerate(levels_by_cell):
+        if lvls:
+            levels_p75[idx // gw, idx % gw] = float(np.percentile(lvls, 75))
+    commercial_ratio = np.where(
+        total_entities > 0,
+        commercial_entities / np.maximum(1, total_entities),
+        0.0,
+    )
+    intersection_density_km2 = intersections / max(1e-6, cell_area_km2)
+    topo_total = intersections + dead_ends
+    dead_end_ratio = np.where(topo_total > 0, dead_ends / np.maximum(1, topo_total), 0.0)
+
+    wc = _sample_worldcover_cells(worldcover_grid, gw, gh)
+    if wc is not None:
+        wc_built, wc_veg_crop = wc
+    else:
+        wc_built = np.zeros((gh, gw), dtype=np.float64)
+        wc_veg_crop = np.zeros((gh, gw), dtype=np.float64)
+
+    return {
+        "bar": bar,
+        "levels_p75": levels_p75,
+        "commercial_ratio": commercial_ratio,
+        "intersection_density_km2": intersection_density_km2,
+        "dead_end_ratio": dead_end_ratio,
+        "wc_built": wc_built,
+        "wc_veg_crop": wc_veg_crop,
+        "has_worldcover": np.array(wc is not None),
+    }
+
+
+def _classify_grid(feats: dict[str, np.ndarray]) -> np.ndarray:
+    """Classify each grid cell into 0=rural, 1=suburb, 2=town, 3=city."""
+    bar = feats["bar"]
+    levels = feats["levels_p75"]
+    comm = feats["commercial_ratio"]
+    isect = feats["intersection_density_km2"]
+    dead = feats["dead_end_ratio"]
+    wc_built = feats["wc_built"]
+    has_wc = bool(feats["has_worldcover"])
+
+    gh, gw = bar.shape
+    grid = np.zeros((gh, gw), dtype=np.uint8)
+
+    for r in range(gh):
+        for c in range(gw):
+            b = float(bar[r, c])
+            lv = float(levels[r, c])
+            cm = float(comm[r, c])
+            ix = float(isect[r, c])
+            de = float(dead[r, c])
+            wb = float(wc_built[r, c])
+
+            # Case A: OSM buildings present -> morphological classification.
+            if b >= 0.01:
+                if (b >= CITY_BAR
+                        or (b >= CITY_BAR_VERTICAL and lv >= CITY_LEVELS_P75)
+                        or (b >= CITY_BAR_VERTICAL and cm >= 0.30 and ix >= CITY_INTERSECTIONS_KM2)):
+                    grid[r, c] = CLASS_TO_ID["city"]
+                elif (b >= TOWN_BAR and (
+                        cm >= TOWN_COMMERCIAL_RATIO
+                        or lv >= TOWN_LEVELS_P75
+                        or (ix >= TOWN_INTERSECTIONS_KM2 and de <= TOWN_DEAD_END_MAX))):
+                    grid[r, c] = CLASS_TO_ID["town"]
+                elif b >= SUBURB_BAR or (has_wc and wb >= SUBURB_WC_BUILT):
+                    grid[r, c] = CLASS_TO_ID["suburb"]
+                else:
+                    grid[r, c] = CLASS_TO_ID["rural"]
+                continue
+
+            # Case B: Unmapped OSM area -> ESA WorldCover raster fallback.
+            if has_wc and wb >= SUBURB_WC_BUILT:
+                if wb >= CITY_WC_BUILT or (wb >= CITY_WC_BUILT_DENSE_STREETS
+                                           and ix >= CITY_INTERSECTIONS_KM2):
+                    grid[r, c] = CLASS_TO_ID["city"]
+                elif wb >= TOWN_WC_BUILT and ix >= TOWN_INTERSECTIONS_KM2 and de <= TOWN_DEAD_END_MAX:
+                    grid[r, c] = CLASS_TO_ID["town"]
+                else:
+                    grid[r, c] = CLASS_TO_ID["suburb"]
+            elif ix >= TOWN_INTERSECTIONS_KM2:
+                # Street grid mapped without buildings or WorldCover -> suburb.
+                grid[r, c] = CLASS_TO_ID["suburb"]
+            else:
+                grid[r, c] = CLASS_TO_ID["rural"]
+
+    return grid
+
+
+def _majority_smooth(grid: np.ndarray, active: np.ndarray, passes: int = 1) -> np.ndarray:
+    """3x3 majority filter over active cells to suppress single-cell speckle."""
+    gh, gw = grid.shape
+    cur = grid.copy()
+    for _ in range(passes):
+        nxt = cur.copy()
+        for r in range(gh):
+            r0, r1 = max(0, r - 1), min(gh, r + 2)
+            for c in range(gw):
+                if not active[r, c]:
+                    continue
+                c0, c1 = max(0, c - 1), min(gw, c + 2)
+                win_active = active[r0:r1, c0:c1]
+                vals = cur[r0:r1, c0:c1][win_active]
+                if vals.size == 0:
+                    continue
+                counts = np.bincount(vals, minlength=len(CLASS_NAMES))
+                # Tie-break in favor of the cell's current class for stability.
+                best = int(np.argmax(counts))
+                if counts[cur[r, c]] == counts[best]:
+                    nxt[r, c] = cur[r, c]
+                else:
+                    nxt[r, c] = best
+        cur = nxt
+    return cur
+
+
+def _connected_components(grid: np.ndarray, active: np.ndarray) -> list[tuple[int, list[tuple[int, int]]]]:
+    """4-connected components of active cells sharing the same class."""
+    gh, gw = grid.shape
+    visited = np.zeros((gh, gw), dtype=bool)
+    comps: list[tuple[int, list[tuple[int, int]]]] = []
+    for r in range(gh):
+        for c in range(gw):
+            if visited[r, c] or not active[r, c]:
+                continue
+            cls_id = int(grid[r, c])
+            q = deque([(r, c)])
+            visited[r, c] = True
+            cells: list[tuple[int, int]] = []
+            while q:
+                cr, cc = q.popleft()
+                cells.append((cr, cc))
+                for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                    if (0 <= nr < gh and 0 <= nc < gw
+                            and not visited[nr, nc] and active[nr, nc]
+                            and int(grid[nr, nc]) == cls_id):
+                        visited[nr, nc] = True
+                        q.append((nr, nc))
+            comps.append((cls_id, cells))
+    return comps
+
+
+def _absorb_small_patches(grid: np.ndarray, active: np.ndarray,
+                          min_patch_cells: int) -> np.ndarray:
+    """Merge connected patches smaller than `min_patch_cells` into their dominant neighbor."""
+    if min_patch_cells <= 1:
+        return grid.copy()
+    gh, gw = grid.shape
+    cur = grid.copy()
+    # Iterate until stable (capped at 4 passes to guarantee termination).
+    for _ in range(4):
+        changed = False
+        for cls_id, cells in _connected_components(cur, active):
+            if len(cells) >= min_patch_cells:
+                continue
+            cell_set = set(cells)
+            nbr_counts: Counter[int] = Counter()
+            for r, c in cells:
+                for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                    if (0 <= nr < gh and 0 <= nc < gw
+                            and active[nr, nc] and (nr, nc) not in cell_set):
+                        nbr_counts[int(cur[nr, nc])] += 1
+            if not nbr_counts:
+                continue
+            replacement = nbr_counts.most_common(1)[0][0]
+            if replacement != cls_id:
+                for r, c in cells:
+                    cur[r, c] = replacement
+                changed = True
+        if not changed:
+            break
+    return cur
+
+
+def _preset_diff_settings(target_preset: str, baseline_preset: str) -> dict[str, float | int]:
+    """Return OVERRIDABLE settings where `target_preset` differs from `baseline_preset`."""
+    base = PRESETS[baseline_preset]
+    target = PRESETS[target_preset]
+    diff: dict[str, float | int] = {}
+    for key in _PRESET_KNOBS:
+        val = getattr(target, key)
+        if val != getattr(base, key):
+            diff[key] = val
+    return diff
+
+
+def _ring_to_wgs84(proj: Projector, coords) -> list[list[float]]:
+    """Convert a shapely LinearRing in tile coords to WGS84 [lon, lat] list."""
+    pts = list(coords)
+    if len(pts) < 4:
+        return []
+    # Drop closing duplicate if present; Leaflet/zones.py accept open or closed rings.
+    if pts[0] == pts[-1]:
+        pts = pts[:-1]
+    px = np.array([p[0] for p in pts], dtype=np.float64)
+    py = np.array([p[1] for p in pts], dtype=np.float64)
+    lats, lons = proj.to_latlon_many(px, py)
+    return [[round(float(lo), 6), round(float(la), 6)] for lo, la in zip(lons, lats)]
+
+
+def _polygonize_zones(
+    grid: np.ndarray,
+    active: np.ndarray,
+    baseline_id: int,
+    proj: Projector,
+    cell_tiles: float,
+    min_patch_cells: int,
+) -> list[dict]:
+    """Convert contiguous non-baseline regions into simplified WGS84 override zones.
+
+    Because KnoxMap zones carry only an exterior ring and resolve overlaps by
+    smallest-area-wins (`knoxbuild/zones.py`), any significant interior hole
+    containing baseline cells is also emitted as a smaller baseline zone so it
+    correctly overrides the enclosing outer polygon.
+    """
+    baseline_name = CLASS_NAMES[baseline_id]
+    simplify_tol = max(1.0, cell_tiles * 0.25)
+    min_poly_area = 0.5 * (cell_tiles ** 2)
+    comps = _connected_components(grid, active)
+
+    out_zones: list[dict] = []
+    class_counters: Counter[str] = Counter()
+
+    def _emit(poly: Polygon, cls_name: str, diff_settings: dict) -> None:
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        for part in parts(poly):
+            if part.area < min_poly_area:
+                continue
+            simplified = part.simplify(simplify_tol, preserve_topology=True)
+            for sp in parts(simplified):
+                if sp.area < min_poly_area:
+                    continue
+                ring = _ring_to_wgs84(proj, sp.exterior.coords)
+                if len(ring) < 3:
+                    continue
+                class_counters[cls_name] += 1
+                label = CLASS_LABELS.get(cls_name, cls_name.title())
+                out_zones.append({
+                    "name": f"Auto: {label} {class_counters[cls_name]}",
+                    "ring": ring,
+                    "settings": dict(diff_settings),
+                    zones.SOURCE_KEY: "auto",
+                    zones.PRESET_KEY: cls_name,
+                })
+
+    # Emit non-baseline components and any significant baseline holes enclosed by them.
+    baseline_restore_settings = {
+        key: getattr(PRESETS[baseline_name], key) for key in _PRESET_KNOBS
+    }
+    for cls_id, cells in comps:
+        if cls_id == baseline_id:
+            continue
+        cls_name = CLASS_NAMES[cls_id]
+        diff = _preset_diff_settings(cls_name, baseline_name)
+        if not diff:
+            continue
+        cell_boxes = [
+            box(c * cell_tiles, r * cell_tiles,
+                min(proj.width, (c + 1) * cell_tiles),
+                min(proj.height, (r + 1) * cell_tiles))
+            for r, c in cells
+        ]
+        merged = unary_union(cell_boxes)
+        for part in parts(merged):
+            _emit(Polygon(part.exterior), cls_name, diff)
+            # Check if this polygon encloses a baseline hole large enough to restore.
+            for hole in part.interiors:
+                hole_poly = Polygon(hole)
+                if hole_poly.area < min_patch_cells * (cell_tiles ** 2) * 0.8:
+                    continue
+                # Sample centroid to check whether the hole is baseline (not another override class).
+                pt = hole_poly.representative_point()
+                hc = min(grid.shape[1] - 1, max(0, int(pt.x / cell_tiles)))
+                hr = min(grid.shape[0] - 1, max(0, int(pt.y / cell_tiles)))
+                if active[hr, hc] and int(grid[hr, hc]) == baseline_id:
+                    _emit(hole_poly, baseline_name, baseline_restore_settings)
+
+    return zones.clean(out_zones)
+
+
+def classify_features(
+    features: Sequence[osm.OSMFeature],
+    proj: Projector,
+    *,
+    shape: dict | None = None,
+    worldcover_grid: np.ndarray | None = None,
+    cell_size_m: float = 300.0,
+    min_patch_cells: int = 4,
+    smooth_passes: int = 1,
+) -> ClassificationResult:
+    """Classify a map's features into a global baseline preset and override zones."""
+    cell_size_m = max(75.0, min(1200.0, float(cell_size_m)))
+    cell_tiles = max(1.0, cell_size_m / max(0.1, proj.meters_per_tile))
+    gw = max(1, int(math.ceil(proj.width / cell_tiles)))
+    gh = max(1, int(math.ceil(proj.height / cell_tiles)))
+
+    active = _active_cell_mask(proj, gw, gh, cell_tiles, shape)
+    cell_feats = _extract_cell_features(
+        features, proj, gw, gh, cell_tiles, worldcover_grid=worldcover_grid
+    )
+    raw_grid = _classify_grid(cell_feats)
+    smoothed = _majority_smooth(raw_grid, active, passes=smooth_passes)
+
+    active_count = int(active.sum())
+    effective_min_patch = min(int(min_patch_cells), max(1, active_count // 16))
+    cleaned_grid = _absorb_small_patches(smoothed, active, effective_min_patch)
+
+    # Global baseline: area-dominant class among active cells.
+    active_vals = cleaned_grid[active]
+    counts = np.bincount(active_vals, minlength=len(CLASS_NAMES))
+    total = int(counts.sum()) or 1
+    baseline_id = int(np.argmax(counts))
+    baseline = CLASS_NAMES[baseline_id]
+    class_shares = {
+        CLASS_NAMES[i]: round(float(counts[i]) / total, 4)
+        for i in range(len(CLASS_NAMES))
+    }
+
+    auto_zones = _polygonize_zones(
+        cleaned_grid, active, baseline_id, proj, cell_tiles, effective_min_patch
+    )
+
+    return ClassificationResult(
+        baseline=baseline,
+        zones=auto_zones,
+        class_shares=class_shares,
+        grid_shape=(gh, gw),
+        cell_size_m=cell_size_m,
+        used_worldcover=bool(cell_feats["has_worldcover"]),
+    )
+
+
+def _load_cached_worldcover(proj: Projector, gw: int, gh: int) -> np.ndarray | None:
+    """Read cached ESA WorldCover tiles on disk for `proj`'s extent, with zero network calls."""
+    try:
+        from knoxdata.worldcover import WorldCover
+        wc = WorldCover()
+        extent = proj.latlon_bbox()
+        if not wc.available(extent) or not wc.cached(extent):
+            return None
+        # Sample at 2x analysis grid resolution (capped) for fast, accurate cell fractions.
+        sample_w = min(2048, max(gw, gw * 2))
+        sample_h = min(2048, max(gh, gh * 2))
+        return wc.rasterise(extent, sample_w, sample_h)
+    except Exception:  # noqa: BLE001 - WorldCover is strictly optional
+        return None
+
+
+def _load_map_osm(map_dir: str, map_name: str, info: dict) -> list[osm.OSMFeature]:
+    """Load cached OSM features from disk for an existing map, with zero network calls."""
+    box_info = info.get("bbox") or {}
+    if not box_info:
+        raise ValueError("Map info has no bounding box.")
+    raw_bbox = (
+        float(box_info["south"]), float(box_info["west"]),
+        float(box_info["north"]), float(box_info["east"]),
+    )
+    osm_bbox = tuple(float(v) for v in info["osm_bbox"]) if info.get("osm_bbox") else raw_bbox
+
+    candidates: list[str] = []
+    if info.get("osm_cache"):
+        candidates.append(os.path.join(map_dir, str(info["osm_cache"])))
+    candidates.append(osm.cache_path(map_dir, f"{map_name}_turned"))
+    candidates.append(osm.cache_path(map_dir, map_name))
+
+    seen: set[str] = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        # filters=None accepts any cached extract already on disk without re-fetching.
+        feats = osm.load_cache(path, osm_bbox, filters=None)
+        if feats is None and osm_bbox != raw_bbox:
+            feats = osm.load_cache(path, raw_bbox, filters=None)
+        if feats is not None:
+            return feats
+
+    raise FileNotFoundError(
+        f"No cached OSM extract found for '{map_name}' in {map_dir}."
+    )
+
+
+def _apply_baseline_to_settings(current: Settings, baseline: str) -> tuple[Settings, list[str]]:
+    """Update preset-controlled knobs in `current` to match `PRESETS[baseline]`."""
+    target = PRESETS[baseline]
+    updates: dict = {}
+    changed_keys: list[str] = []
+    for key in _PRESET_KNOBS:
+        new_val = getattr(target, key)
+        if getattr(current, key) != new_val:
+            updates[key] = new_val
+            changed_keys.append(key)
+    if not updates:
+        return current, []
+    return replace(current, **updates), changed_keys
+
+
+def classify_map_dir(
+    map_dir: str,
+    map_name: str | None = None,
+    *,
+    cell_size_m: float = 300.0,
+    min_patch_cells: int = 4,
+    save: bool = True,
+    apply_baseline: bool = False,
+) -> dict:
+    """Run incremental spatial classification on an existing generated map directory.
+
+    Reuses cached OSM extracts and cached ESA WorldCover tiles on disk (zero
+    network calls). When `save=True`, replaces previous `"source": "auto"`
+    zones in `<map_name>_zones.json` while preserving all manually drawn zones,
+    and invalidates only the affected downstream pipeline stages in
+    `knoxmap_map.json`.
+    """
+    map_dir = os.path.abspath(map_dir)
+    if not map_name:
+        map_name = os.path.basename(map_dir)
+
+    info_path = os.path.join(map_dir, f"{map_name}_info.json")
+    info = knoxfiles.read(info_path, "the map info")
+    if not isinstance(info, dict) or not info.get("bbox"):
+        raise FileNotFoundError(f"Map metadata not found or incomplete: {info_path}")
+
+    box_info = info["bbox"]
+    south = float(box_info["south"])
+    west = float(box_info["west"])
+    north = float(box_info["north"])
+    east = float(box_info["east"])
+    meters_per_tile = float(info.get("meters_per_tile") or 1.0)
+    rotation = float(info.get("rotation") or 0.0)
+    proj = Projector.build(south, west, north, east, meters_per_tile, rotation)
+
+    features = _load_map_osm(map_dir, map_name, info)
+
+    # Load saved settings to honour include_proposed_roads and detect baseline changes.
+    settings_path = os.path.join(map_dir, "settings.json")
+    raw_settings = knoxfiles.read(settings_path, "the map settings", default={})
+    current_settings = Settings.from_dict(raw_settings if isinstance(raw_settings, dict) else {})
+    features = osm.proposed_roads(features, current_settings.include_proposed_roads)
+
+    cell_tiles = max(1.0, float(cell_size_m) / max(0.1, meters_per_tile))
+    gw = max(1, int(math.ceil(proj.width / cell_tiles)))
+    gh = max(1, int(math.ceil(proj.height / cell_tiles)))
+    wc_grid = _load_cached_worldcover(proj, gw, gh)
+
+    result = classify_features(
+        features, proj,
+        shape=info.get("shape"),
+        worldcover_grid=wc_grid,
+        cell_size_m=cell_size_m,
+        min_patch_cells=min_patch_cells,
+    )
+
+    existing = zones.load(map_dir, map_name)
+    manual_zones = [z for z in existing if z.get(zones.SOURCE_KEY) != "auto"]
+    merged = manual_zones + result.zones
+
+    baseline_applied = False
+    changed_settings: list[str] = []
+    from_stage = "build"
+
+    if apply_baseline:
+        updated_settings, changed_settings = _apply_baseline_to_settings(
+            current_settings, result.baseline
+        )
+        if changed_settings:
+            baseline_applied = True
+            if any(k in _RENDER_PRESET_KNOBS for k in changed_settings):
+                from_stage = "generate"
+            if save:
+                knoxfiles.write(settings_path, updated_settings.to_dict(), indent=2)
+
+    if save:
+        zones.save(map_dir, map_name, merged)
+        stages_needed = mapstate.invalidate(map_dir, from_stage)
+    else:
+        stages_needed = list(mapstate.STAGES[mapstate.STAGES.index(from_stage):])
+
+    return {
+        "mapName": map_name,
+        "baseline": result.baseline,
+        "zones": merged,
+        "autoCount": len(result.zones),
+        "manualCount": len(manual_zones),
+        "classShares": result.class_shares,
+        "gridShape": list(result.grid_shape),
+        "cellSizeM": result.cell_size_m,
+        "usedWorldcover": result.used_worldcover,
+        "baselineApplied": baseline_applied,
+        "changedSettings": changed_settings,
+        "stagesNeeded": stages_needed,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m knoxbuild.classify",
+        description="Auto-classify neighborhood presets (City/Town/Suburb/Rural) "
+                    "as editable override zones for an existing KnoxMap.",
+    )
+    ap.add_argument("map_dir", help="Path to an existing map folder under output/<map>/")
+    ap.add_argument("--name", default=None, help="Map name (defaults to folder basename)")
+    ap.add_argument("--cell-size", type=float, default=300.0,
+                    help="Analysis grid cell size in metres (default: 300)")
+    ap.add_argument("--min-patch", type=int, default=4,
+                    help="Minimum connected cells for an override patch (default: 4)")
+    ap.add_argument("--apply-baseline", action="store_true",
+                    help="Also update settings.json preset knobs to the detected baseline")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Compute classification without writing zones or settings")
+    ap.add_argument("--json", action="store_true",
+                    help="Print machine-readable JSON summary")
+    args = ap.parse_args(argv)
+
+    out = classify_map_dir(
+        args.map_dir,
+        args.name,
+        cell_size_m=args.cell_size,
+        min_patch_cells=args.min_patch,
+        save=not args.dry_run,
+        apply_baseline=args.apply_baseline,
+    )
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        shares = ", ".join(f"{k}={v * 100:.1f}%" for k, v in out["classShares"].items())
+        print(f"map             : {out['mapName']}")
+        print(f"baseline preset : {out['baseline']} ({shares})")
+        print(f"override zones  : {out['autoCount']} auto, {out['manualCount']} manual preserved")
+        print(f"worldcover used : {'yes' if out['usedWorldcover'] else 'no'}")
+        print(f"stages needed   : {' -> '.join(out['stagesNeeded'])}")
+        if args.dry_run:
+            print("(dry run: nothing written)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
