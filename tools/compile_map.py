@@ -41,6 +41,10 @@ import knoxstop  # noqa: E402
 # waiting on something that will not come), not slow; waiting two hours for it
 # held the whole compile up and then threw away the run.
 BATCH_TIMEOUT = 30 * 60
+# Fallback wall-clock budget per cell for a full-map knoxlots run when there is
+# no prior compile history, plus an inactivity timeout when progress stalls.
+KNOXLOTS_SECONDS_PER_CELL = 1.0
+KNOXLOTS_STALL_TIMEOUT = 15 * 60
 # How often a running batch is asked whether the window wants it stopped.
 STOP_POLL_SECONDS = 1.0
 
@@ -278,8 +282,31 @@ if sys.platform == "win32":
             self._cleanup()
 
 
-def _run_batch(cmd, should_stop, started: float, tick=None):
-    """Run one WorldEd batch, watching for a stop while it works.
+def knoxlots_timeout(project: Path, cells: int) -> float:
+    """Upper-bound wall-clock timeout for a full-map knoxlots run.
+
+    Uses the worst-case historical compile rate from web.forecast when prior
+    maps exist, and always allows at least BATCH_TIMEOUT and
+    cells * KNOXLOTS_SECONDS_PER_CELL so a first-time mega-map is not killed
+    at 30 minutes while still making steady progress.
+    """
+    budget = max(float(BATCH_TIMEOUT), float(cells) * KNOXLOTS_SECONDS_PER_CELL)
+    try:
+        from web import forecast
+        upper = forecast.compile_upper_bound(project)
+        if upper is not None and upper > budget:
+            budget = upper
+    except Exception:  # noqa: BLE001 - optional forecast must never block a compile
+        pass
+    return budget
+
+
+def _run_batch(cmd, should_stop, started: float, tick=None,
+               timeout: float = BATCH_TIMEOUT,
+               stall_timeout: float | None = None,
+               progress=None,
+               on_stdout=None):
+    """Run one compiler process, watching for a stop, timeout, or stall while it works.
 
     subprocess.run waits for the process and nothing else, so a compile could
     only be stopped between batches - and one batch of a big map is minutes.
@@ -309,7 +336,7 @@ def _run_batch(cmd, should_stop, started: float, tick=None):
                                     **kwargs)
 
         def said() -> tuple[str, str]:
-            """Whatever WorldEd wrote, however it ended."""
+            """Whatever the process wrote, however it ended."""
             texts = []
             for handle in (out_f, err_f):
                 try:
@@ -319,22 +346,52 @@ def _run_batch(cmd, should_stop, started: float, tick=None):
                     texts.append("")
             return texts[0], texts[1]
 
+        out_pos = 0
+        last_progress = None
+        last_progress_at = started
+
+        def drain_stdout() -> None:
+            nonlocal out_pos
+            if on_stdout is None:
+                return
+            try:
+                out_f.seek(out_pos)
+                chunk = out_f.read()
+                if chunk:
+                    out_pos = out_f.tell()
+                    on_stdout(chunk)
+            except OSError:
+                pass
+
         while True:
             try:
                 proc.wait(timeout=STOP_POLL_SECONDS)
             except subprocess.TimeoutExpired:
                 pass
             else:
+                drain_stdout()
                 out, err = said()
                 return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
             if should_stop is not None and should_stop():
                 _end_batch(proc)
                 raise knoxstop.Stopped("the compile")
+            drain_stdout()
             if tick is not None:
                 tick()
-            if time.time() - started > BATCH_TIMEOUT:
+            now = time.time()
+            if stall_timeout is not None and progress is not None:
+                cur = progress()
+                if cur is not None:
+                    if last_progress is None or cur > last_progress:
+                        last_progress = cur
+                        last_progress_at = now
+                if now - last_progress_at > stall_timeout:
+                    _end_batch(proc)
+                    raise subprocess.TimeoutExpired(cmd, stall_timeout,
+                                                    output=said()[0], stderr=said()[1])
+            if now - started > timeout:
                 _end_batch(proc)
-                raise subprocess.TimeoutExpired(cmd, BATCH_TIMEOUT,
+                raise subprocess.TimeoutExpired(cmd, timeout,
                                                 output=said()[0], stderr=said()[1])
 
 
@@ -969,6 +1026,30 @@ def _source_stamp(project: Path) -> dict:
             "made": {s: (stages.get(s) or {}).get("at") for s in ("generate", "build")}}
 
 
+_V2_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _knoxlots_compile_v2(exe: Path) -> bool:
+    """Whether this knoxlots binary supports --resume, --progress, and --hashes."""
+    try:
+        st = exe.stat()
+        key = (str(exe), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return False
+    if key in _V2_CACHE:
+        return _V2_CACHE[key]
+    try:
+        proc = subprocess.run(
+            [str(exe), "compile-version"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        ok = proc.returncode == 0 and proc.stdout.strip() == "2"
+    except Exception:  # noqa: BLE001 - older binary or transient failure -> legacy flags
+        ok = False
+    _V2_CACHE[key] = ok
+    return ok
+
+
 def compile_rust(project_dir: str, on_progress=None, should_stop=None, workers: int | None = None,
                  on_phase=None, incremental=True) -> int:
     """Compile with knoxlots instead of WorldEd: no bitmap limit, no batches.
@@ -1037,9 +1118,11 @@ def compile_rust(project_dir: str, on_progress=None, should_stop=None, workers: 
                 same = json.loads((src / SOURCE_STAMP).read_text(encoding="utf-8")) == stamp
             except (OSError, ValueError):
                 same = False
+            v2 = _knoxlots_compile_v2(exe)
             if not same or cache.state is not None or not incremental:
                 shutil.rmtree(scratch, ignore_errors=True)
-            shutil.rmtree(out, ignore_errors=True)
+            elif not v2:
+                shutil.rmtree(out, ignore_errors=True)
             src.mkdir(parents=True, exist_ok=True)
             (src / SOURCE_STAMP).write_text(json.dumps(stamp), encoding="utf-8")
             kept = len(list(src.glob("row_*.done")))
@@ -1089,16 +1172,52 @@ def compile_rust(project_dir: str, on_progress=None, should_stop=None, workers: 
                 raise RuntimeError("The compile did not prepare all the selected cells")
             expected = compile_cells.lot_names(built_cells)
             total = len(expected) // 3
+            hashes_path = scratch / "hashes.json"
             if total:
                 phase(f"Writing lot files: 0 of {total} cells", 0.6)
+                run_timeout = knoxlots_timeout(project, total)
+                done_count = [0]
+                cmd = [str(exe), "compile", str(src), str(out),
+                       "--threads", str(workers or os.cpu_count() or 1)]
+                if v2:
+                    cmd.extend(["--progress", "--hashes", str(hashes_path)])
+                    if same and cache.state is None and incremental and out.is_dir():
+                        cmd.append("--resume")
+                    out_buf = [""]
 
-                def tick() -> None:
-                    done = sum(1 for _ in out.glob("*.lotheader")) if out.exists() else 0
-                    phase(f"Writing lot files: {done} of {total} cells",
-                          0.6 + 0.35 * min(done, total) / total)
+                    def on_stdout(chunk: str) -> None:
+                        out_buf[0] += chunk
+                        while "\n" in out_buf[0]:
+                            line, out_buf[0] = out_buf[0].split("\n", 1)
+                            if line.startswith("progress "):
+                                parts = line[9:].strip().split("/", 1)
+                                if parts and parts[0].isdigit():
+                                    done_count[0] = int(parts[0])
+                                    phase(
+                                        f"Writing lot files: {done_count[0]} of {total} cells",
+                                        0.6 + 0.35 * min(done_count[0], total) / total,
+                                    )
 
-                cmd = [str(exe), "compile", str(src), str(out), "--threads", str(workers or os.cpu_count() or 1)]
-                proc = _run_batch(cmd, should_stop or (lambda: False), time.time(), tick=tick)
+                    proc = _run_batch(
+                        cmd, should_stop or (lambda: False), time.time(),
+                        timeout=run_timeout,
+                        stall_timeout=KNOXLOTS_STALL_TIMEOUT,
+                        progress=lambda: done_count[0],
+                        on_stdout=on_stdout,
+                    )
+                else:
+                    def tick() -> None:
+                        done_count[0] = sum(1 for _ in out.glob("*.lotheader")) if out.exists() else 0
+                        phase(f"Writing lot files: {done_count[0]} of {total} cells",
+                              0.6 + 0.35 * min(done_count[0], total) / total)
+
+                    proc = _run_batch(
+                        cmd, should_stop or (lambda: False), time.time(),
+                        tick=tick,
+                        timeout=run_timeout,
+                        stall_timeout=KNOXLOTS_STALL_TIMEOUT,
+                        progress=lambda: done_count[0],
+                    )
                 if proc.returncode != 0:
                     raise RuntimeError(f"knoxlots failed (exit {proc.returncode}): {_why(proc)}")
                 if expected != {p.name for p in out.iterdir()}:
@@ -1115,7 +1234,18 @@ def compile_rust(project_dir: str, on_progress=None, should_stop=None, workers: 
             if total:
                 for f in out.iterdir():
                     os.replace(f, lots / f.name)
-            outputs = compile_cells.lot_hashes(lots)
+            outputs = None
+            if total and v2 and hashes_path.is_file():
+                try:
+                    written_hashes = json.loads(hashes_path.read_text(encoding="utf-8"))
+                    if isinstance(written_hashes, dict) and written_hashes.keys() == expected:
+                        outputs = ({**cache.state["outputs"], **written_hashes}
+                                   if cache.partial and cache.state is not None
+                                   else written_hashes)
+                except (OSError, ValueError):
+                    outputs = None
+            if outputs is None:
+                outputs = compile_cells.lot_hashes(lots)
             cache.save(src, outputs)
             cells = len(outputs) // 3
             if on_progress:
@@ -1125,7 +1255,12 @@ def compile_rust(project_dir: str, on_progress=None, should_stop=None, workers: 
             return cells
         finally:
             # Kept for the next run after a stop or a failure (see above).
-            shutil.rmtree(scratch if finished else out, ignore_errors=True)
+            # With knoxlots v2 (--resume), also keep out so completed lot files
+            # are not thrown away on a stop or timeout.
+            if finished:
+                shutil.rmtree(scratch, ignore_errors=True)
+            elif not _knoxlots_compile_v2(exe):
+                shutil.rmtree(out, ignore_errors=True)
 
 
 def compile_map(project_dir: str, batch: int = 4, exe: str | None = None,

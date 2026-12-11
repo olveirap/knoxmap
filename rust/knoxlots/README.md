@@ -27,10 +27,16 @@ from WorldEd's code.
                                             from a plain grid of squares, and compare
     knoxlots blank-chunkdata <in> <out>     copy a lots folder with every chunkdata blank
     knoxlots export <lots> <src> [--keep-zombie]   cell sources made from existing lot files
-    knoxlots compile <src> <out> [--threads N]     lot files made from cell sources
+    knoxlots compile <src> <out> [--threads N] [--resume] [--progress] [--hashes <path>]
+                                                   lot files made from cell sources
+    knoxlots compile-version                       prints 2 when --resume/--progress/--hashes are supported
     knoxlots compare <a> <b>                same .lotheader and .lotpack files in both folders?
 
-`compile` reads the source format in `SOURCE_FORMAT.md`.
+`compile` reads the source format in `SOURCE_FORMAT.md`, writing each output file
+atomically. With `--resume`, cells whose three output files already exist and are
+non-empty are skipped. `--progress` prints throttled `progress <done>/<total>`
+lines to stdout so KnoxMap does not have to poll the output directory, and
+`--hashes <path>` writes a JSON map of output filenames to SHA-256 digests.
 
 KnoxMap also uses this executable to prepare those sources. The Python
 coordinator probes `knoxlots source-worker-version`, then dispatches

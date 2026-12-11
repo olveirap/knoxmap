@@ -9,7 +9,8 @@
 //! - The header's tile table holds exactly the tiles the cell uses, once each,
 //!   sorted by name.
 
-use crate::pack::{encode, expand, Pack, Rec};
+use crate::pack::{encode, expand, Pack, Rec, MAGIC as PACK_MAGIC};
+use crate::put_u32;
 
 pub const SIDE: usize = 256;
 pub const CHUNKS: usize = 32;
@@ -126,5 +127,69 @@ impl Cell {
             chunks.push(encode(&grid));
         }
         (table, Pack { version: 1, chunks })
+    }
+
+    /// Directly serialize the header's tile table and `.lotpack` bytes without
+    /// allocating per-square `Vec<u32>` or intermediate `Rec` buffers.
+    pub fn to_pack_bytes(&self) -> (Vec<String>, Vec<u8>) {
+        let mut used = vec![false; self.names.len()];
+        for sq in self.squares.iter().flatten() {
+            for &t in &sq.tiles {
+                used[t as usize] = true;
+            }
+        }
+        let mut table: Vec<String> = (0..self.names.len())
+            .filter(|&i| used[i])
+            .map(|i| self.names[i].clone())
+            .collect();
+        table.sort();
+        table.dedup();
+        let mut number = vec![0u32; self.names.len()];
+        for (i, n) in self.names.iter().enumerate() {
+            if used[i] {
+                number[i] = table.binary_search(n).expect("a used name is in the table") as u32;
+            }
+        }
+        const SKIP: u32 = 0xFFFF_FFFF;
+        let num_chunks = CHUNKS * CHUNKS;
+        let start = 12 + 8 * num_chunks;
+        let mut out = Vec::with_capacity(start + 64 * 1024);
+        out.extend_from_slice(PACK_MAGIC);
+        put_u32(&mut out, 1);
+        put_u32(&mut out, num_chunks as u32);
+        out.resize(start, 0);
+
+        for i in 0..num_chunks {
+            let off = out.len() as u64;
+            let pos = 12 + i * 8;
+            out[pos..pos + 8].copy_from_slice(&off.to_le_bytes());
+            let (cx, cy) = (i / CHUNKS, i % CHUNKS);
+            let mut run = 0u32;
+            for z in 0..self.levels {
+                for r in 0..SQUARES_PER_CHUNK_LEVEL {
+                    let (x, y) = (cx * CHUNK + r / CHUNK, cy * CHUNK + r % CHUNK);
+                    match &self.squares[at(z, x, y)] {
+                        None => run += 1,
+                        Some(sq) => {
+                            if run > 0 {
+                                put_u32(&mut out, SKIP);
+                                put_u32(&mut out, run);
+                                run = 0;
+                            }
+                            put_u32(&mut out, (1 + sq.tiles.len()) as u32);
+                            put_u32(&mut out, sq.room);
+                            for &t in &sq.tiles {
+                                put_u32(&mut out, number[t as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+            if run > 0 {
+                put_u32(&mut out, SKIP);
+                put_u32(&mut out, run);
+            }
+        }
+        (table, out)
     }
 }
