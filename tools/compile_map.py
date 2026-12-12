@@ -517,7 +517,7 @@ def assign_converted_maps(pzw: Path) -> int:
 
 WORLD_CELL = 300      # tiles in one cell of the world, as the .pzw counts them
 LOT_CELL = 256        # tiles in one compiled lot file
-LOT_FILE = re.compile(r"^(?:world_|chunkdata_)?(\d+)_(\d+)\.(?:lotheader|lotpack|bin)$")
+LOT_FILE = re.compile(r"^(?:world_|chunkdata_)?(-?\d+)_(-?\d+)\.(?:lotheader|lotpack|bin)$")
 
 
 def world_extent(pzw: Path) -> tuple[int, int, int, int]:
@@ -620,6 +620,13 @@ def clear_stale(project: Path) -> None:
     if written and min(p.stat().st_mtime for p in written) < inputs:
         for p in written:
             p.unlink()
+    # A run stopped mid-cell leaves its .lotheader with no (or an empty)
+    # .lotpack, and the CLI skips any cell that has a header: drop the header
+    # so the cell is done again.
+    for head in (lots.glob("*.lotheader") if lots.is_dir() else []):
+        pack = lots / f"world_{head.stem}.lotpack"
+        if not pack.is_file() or pack.stat().st_size == 0:
+            head.unlink(missing_ok=True)
     converted = list(tmx.glob("*.tmx")) if tmx.is_dir() else []
     if converted and min(p.stat().st_mtime for p in converted) < terrain:
         for p in converted:
@@ -1556,6 +1563,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Compile failed: {exc}", file=sys.stderr)
         return 1
     print(f"compiled {total} cells into {args.project_dir}/lots")
+    holes = failed_cells(args.project_dir)
+    if holes:
+        # A script must not take a map with holes in it for a finished one.
+        print(f"{len(holes)} batch(es) could not be compiled; see {FAILURES_FILE}",
+              file=sys.stderr)
+        return 2
     return 0
 
 

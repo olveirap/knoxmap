@@ -552,12 +552,10 @@ def _clear_building_vegetation(veg: Image.Image, feats: list[OSMFeature],
 
 def _clear_road_vegetation(veg: Image.Image, landscape: Image.Image) -> None:
     """Keep trees, scrub, and grass off every rasterized road, sidewalk, rail, and water tile."""
-    import numpy as np
     from ..rail_tiles import RAIL_RULES
-    from . import native_pixels
 
     road_tuple = ((C.DARK_ASPHALT, C.MEDIUM_ASPHALT, C.LIGHT_ASPHALT,
-                   C.DARKEST_ASPHALT, C.PALE_CONCRETE, C.PAVING, C.DIRT,
+                   C.DARKEST_ASPHALT, C.PALE_CONCRETE, C.PAVING,
                    C.DARK_POTHOLE, C.LIGHT_POTHOLE, C.WATER)
                   + tuple(colour for _, colour, _ in RAIL_RULES))
     veg_tuple = (C.TREES, C.TREES_DARK_GRASS, C.SPARSE_TREES,
@@ -565,11 +563,25 @@ def _clear_road_vegetation(veg: Image.Image, landscape: Image.Image) -> None:
                  C.BUSHES_TREES_DARK_GRASS, C.BUSHES, C.DENSE_BUSHES_GRASS,
                  C.FLOWERS, C.BOULDERS, C.ROCKS,
                  C.TREE_BIG, C.TREE_HUGE, C.TREE_GIANT, C.TREE_SMALL)
+    _clear_growth_on(veg, landscape, road_tuple, veg_tuple)
+    # Dirt is a path as often as it is bare ground: trees and grass come off
+    # it, but the rock fields and tundra scrub paint_rocks lays on bare ground
+    # (generator/rendering/fields.py) are meant to stay.
+    _clear_growth_on(veg, landscape, (C.DIRT,),
+                     tuple(c for c in veg_tuple if c not in (C.BOULDERS, C.ROCKS, C.BUSHES)))
+
+
+def _clear_growth_on(veg: Image.Image, landscape: Image.Image,
+                     ground_tuple: tuple, veg_tuple: tuple) -> None:
+    """Clear every `veg_tuple` colour from tiles whose ground is in `ground_tuple`."""
+    import numpy as np
+    from . import native_pixels
+
     if native_pixels.clear_road_vegetation(
-        veg, landscape, road_tuple, veg_tuple, C.VEG_NOTHING
+        veg, landscape, ground_tuple, veg_tuple, C.VEG_NOTHING
     ):
         return
-    road_colours = np.array(road_tuple, dtype=np.uint8)
+    road_colours = np.array(ground_tuple, dtype=np.uint8)
     veg_colours = np.array(veg_tuple, dtype=np.uint8)
     width, height = landscape.size
     for top in range(0, height, 256):
@@ -709,8 +721,14 @@ def _paint_plaza_planters(veg: Image.Image, landscape: Image.Image,
     veg_px = veg.load()
     young = C.TREE_SMALL if tree_rules_ready() else C.TREES
     planted = 0
-    for gy in range(PLAZA_PLANTER_CLEAR + 1, h - PLAZA_PLANTER_CLEAR - 2, PLAZA_PLANTER_STEP):
-        for gx in range(PLAZA_PLANTER_CLEAR + 1, w - PLAZA_PLANTER_CLEAR - 2, PLAZA_PLANTER_STEP):
+    # The grid and the seeds are in whole-map tiles, so every chunk of a
+    # chunked render puts its planters where the unchunked map does.
+    ox, oy = global_origin()
+    lo = PLAZA_PLANTER_CLEAR + 1      # the grid's phase, as it was before chunks
+    for gy in range(aligned_start(lo, oy - lo, PLAZA_PLANTER_STEP),
+                    h - PLAZA_PLANTER_CLEAR - 2, PLAZA_PLANTER_STEP):
+        for gx in range(aligned_start(lo, ox - lo, PLAZA_PLANTER_STEP),
+                        w - PLAZA_PLANTER_CLEAR - 2, PLAZA_PLANTER_STEP):
             # Ensure the 3x3 planter and its margin lie inside C.PAVING and clear of buildings.
             sub_plaza = plaza_mask[gy - PLAZA_PLANTER_CLEAR:gy + PLAZA_PLANTER_CLEAR + 3,
                                    gx - PLAZA_PLANTER_CLEAR:gx + PLAZA_PLANTER_CLEAR + 3]
@@ -720,10 +738,10 @@ def _paint_plaza_planters(veg: Image.Image, landscape: Image.Image,
                 gy - 2:gy + 5, gx - 2:gx + 5
             ].any():
                 continue
-            if not all(land_px[gy + dy, gx + dx] == C.PAVING
+            if not all(land_px[gx + dx, gy + dy] == C.PAVING
                        for dy in range(-1, 4) for dx in range(-1, 4)):
                 continue
-            rng = random.Random((gx * 73856093) ^ (gy * 19349663) ^ 0x51A2A)
+            rng = random.Random(((gx + ox) * 73856093) ^ ((gy + oy) * 19349663) ^ 0x51A2A)
             for dy in range(3):
                 for dx in range(3):
                     land_px[gx + dx, gy + dy] = C.MEDIUM_GRASS
