@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import PIL
@@ -44,6 +46,31 @@ def digest(p):
         return None
 
 
+def _file_sig(p: Path) -> tuple[int, int] | None:
+    try:
+        st = p.stat()
+        return (st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def digest_with_stat(p: Path) -> tuple[str | None, tuple[int, int] | None]:
+    sig = _file_sig(p)
+    if sig is None:
+        return None, None
+    return digest(p), sig
+
+
+def digest_if_changed(p: Path, prev_hash: str | None,
+                      prev_sig: tuple[int, int] | None) -> str | None:
+    sig = _file_sig(p)
+    if sig is None:
+        return None
+    if prev_sig is not None and sig == prev_sig:
+        return prev_hash
+    return digest(p)
+
+
 def lot_paths(folder):
     return (p for p in folder.iterdir()
             if p.name.endswith(".lotheader") or
@@ -52,7 +79,13 @@ def lot_paths(folder):
 
 
 def lot_hashes(folder):
-    return {p.name: digest(p) for p in lot_paths(folder)}
+    paths = list(lot_paths(folder))
+    if len(paths) <= 16:
+        return {p.name: digest(p) for p in paths}
+    workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        hashes = pool.map(digest, paths)
+        return {p.name: h for p, h in zip(paths, hashes)}
 
 
 def cells_from_sources(src):
@@ -85,7 +118,9 @@ class CellCache:
         self.pzw = project / (project.name + ".pzw")
         layout = self.pzw.read_bytes()
         self.pzw_hash = hashlib.sha256(layout).hexdigest()
-        self.guard = self._guard(layout)
+        self._guard_sigs: dict[Path, tuple[int, int] | None] = {}
+        self._guard_hashes: dict[Path, str | None] = {}
+        self.guard = self._guard(layout, record=True)
         from tools.terrain_source import project_origin
         ox, oy = project_origin(str(project))
         bmp = project / (project.name + ".bmp")
@@ -95,7 +130,8 @@ class CellCache:
                           for x in range(ox // side, (ox + w - 1) // side + 1)}
         self.all_rows = {str(y) for _, y in self.all_cells}
         self.lots = map_source.read_lots(str(project))
-        self.inputs = self._building_hashes()
+        self._input_sigs: dict[str, tuple[int, int] | None] = {}
+        self.inputs = self._building_hashes(record=True)
         self.state = None
         self.partial = False
         self.changed = set()
@@ -115,13 +151,22 @@ class CellCache:
             except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
                 pass
 
-    def _guard(self, layout):
+    def _guard(self, layout, record: bool = False):
         name = self.project.name
         paths = [self.project / (name + suffix) for suffix in
-                 (".bmp", "_veg.bmp", "_ZombieSpawnMap.bmp")]
+                 (".bmp", "_veg.bmp", "_ZombieSpawnMap.bmp")] + list(self.extras)
         layout_hash = hashlib.sha256(LOT_LINE.sub(b"", layout)).hexdigest()
+        digests = []
+        for p in paths:
+            if record:
+                h, sig = digest_with_stat(p)
+                self._guard_hashes[p] = h
+                self._guard_sigs[p] = sig
+                digests.append(h)
+            else:
+                digests.append(digest_if_changed(p, self._guard_hashes.get(p), self._guard_sigs.get(p)))
         return [knoxlog.version(), sys.version, np.__version__, PIL.__version__, layout_hash,
-                *(digest(p) for p in paths + self.extras)]
+                *digests]
 
     def _valid_footprints(self, footprints):
         return (footprints.keys() == self.all_rows
@@ -131,18 +176,39 @@ class CellCache:
                     for name, cols in row.items())
                     for y, row in footprints.items()))
 
-    def _building_hashes(self):
-        inputs = {}
-        for t, *_ in self.lots:
-            if t not in inputs:
+    def _building_hashes(self, record: bool = False):
+        unique = list(dict.fromkeys(t for t, *_ in self.lots))
+        bdir = self.project / "buildings"
+        if not record:
+            inputs = {}
+            for t in unique:
                 knoxstop.check(self.should_stop, "the compile")
-                inputs[t] = digest(self.project / "buildings" / (t + ".tbx"))
+                inputs[t] = digest_if_changed(
+                    bdir / (t + ".tbx"), self.inputs.get(t), self._input_sigs.get(t)
+                )
+            return inputs
+
+        def hash_one(t: str):
+            knoxstop.check(self.should_stop, "the compile")
+            return t, digest_with_stat(bdir / (t + ".tbx"))
+
+        inputs = {}
+        if len(unique) <= 16:
+            results = (hash_one(t) for t in unique)
+        else:
+            workers = min(8, os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(hash_one, unique))
+        for t, (h, sig) in results:
+            inputs[t] = h
+            self._input_sigs[t] = sig
         return inputs
 
     def verify_inputs(self):
         layout = self.pzw.read_bytes()
         if (hashlib.sha256(layout).hexdigest() != self.pzw_hash
-                or self.guard != self._guard(layout) or self.inputs != self._building_hashes()):
+                or self.guard != self._guard(layout, record=False)
+                or self.inputs != self._building_hashes(record=False)):
             raise RuntimeError("The map changed during compilation. Compile it again.")
 
     def select(self, room_rows, origin, size):

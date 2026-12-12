@@ -24,6 +24,10 @@ from knoxbuild import mapstate
 # says how far along it is as it goes.
 STEPS = ("generate", "build", "compile")
 
+# Safety multiplier applied to the worst-case historical compile rate when
+# sizing an upper-bound timeout for a full-map knoxlots run.
+COMPILE_TIMEOUT_SAFETY = 2.5
+
 
 def size_of(south: float, west: float, north: float, east: float,
             meters_per_tile: float) -> tuple[int, int]:
@@ -145,3 +149,33 @@ def forecast(output_dir, south: float, west: float, north: float, east: float,
         "basis": basis,
         "measured": measured,
     }
+
+
+def compile_upper_bound(map_dir: Path | str,
+                        safety: float = COMPILE_TIMEOUT_SAFETY) -> float | None:
+    """Upper-bound compile duration in seconds for an existing map folder.
+
+    Uses the slowest (max) historical compile rate across maps in the same
+    output directory, scaled by ``safety``. Returns None when no timed compile
+    history exists yet.
+    """
+    project = Path(map_dir)
+    collected = _collect_rates(project.parent)
+    try:
+        with open(project / f"{project.name}_info.json", encoding="utf-8") as f:
+            info = json.load(f)
+        tiles = int(info.get("width_tiles") or 0) * int(info.get("height_tiles") or 0)
+    except (OSError, ValueError):
+        tiles = 0
+    map_bldgs, map_floors = _building_counts(project)
+
+    f_vals = collected["floors"]["compile"]
+    b_vals = collected["buildings"]["compile"]
+    t_vals = collected["tiles"]["compile"]
+    if map_floors > 0 and f_vals:
+        return max(f_vals) * map_floors * safety
+    if map_bldgs > 0 and b_vals:
+        return max(b_vals) * map_bldgs * safety
+    if tiles > 0 and t_vals:
+        return max(t_vals) * tiles * safety
+    return None

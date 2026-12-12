@@ -15,10 +15,10 @@ mod worker;
 use knoxlots::cell::Cell;
 use knoxlots::chunkdata::ChunkData;
 use knoxlots::header::Header;
-use knoxlots::compile::{compile_cell, export_cell, Manifest};
-use knoxlots::kcell::KCell;
+use knoxlots::compile::{blank_chunkdata_bytes, compile_kcell_bytes, export_cell, Manifest};
 use knoxlots::pack::Pack;
 use knoxlots::render::{render_lots, tile_list};
+use knoxlots::sha256;
 use std::{env, fs, io::Write, path::Path, path::PathBuf, process::ExitCode};
 
 #[derive(Default)]
@@ -204,8 +204,31 @@ fn export(lots: &str, src: &str, keep_zombie: bool) -> ExitCode {
     if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
-fn compile(src: &str, out: &str, threads: usize) -> ExitCode {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = name_of(dest);
+    let tmp = dest.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn non_empty_file(p: &Path) -> bool {
+    fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+struct CompileOpts<'a> {
+    threads: usize,
+    resume: bool,
+    progress: bool,
+    hashes: Option<&'a str>,
+}
+
+fn compile(src: &str, out: &str, opts: CompileOpts<'_>) -> ExitCode {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
     let manifest_path = Path::new(src).join("source.txt");
     let manifest = match fs::read_to_string(&manifest_path)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))
@@ -246,30 +269,86 @@ fn compile(src: &str, out: &str, threads: usize) -> ExitCode {
         eprintln!("{out}: {e}");
         return ExitCode::from(2);
     }
+    // Remove any orphaned temp files left by an interrupted run.
+    if let Ok(existing) = fs::read_dir(out) {
+        for entry in existing.flatten() {
+            let n = name_of(&entry.path());
+            if n.starts_with('.') && n.ends_with(".tmp") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let total = cells.len();
     let done = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
+    let started = Instant::now();
+    let last_report_ms = AtomicU64::new(0);
     let errors = std::sync::Mutex::new(Vec::<String>::new());
+    let hashes = opts.hashes.map(|_| std::sync::Mutex::new(Vec::<(String, String)>::with_capacity(total * 3)));
+    let blank_chunk = blank_chunkdata_bytes();
+    let blank_hash = opts.hashes.map(|_| sha256::hex(blank_chunk));
+
     std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
+        for _ in 0..opts.threads.max(1) {
             scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
+                let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(path) = cells.get(i) else { break };
                 let name = name_of(path);
                 let (x, y) = cell_of(&name, "cell_", ".kcell").expect("filtered above");
-                let res = (|| -> Result<(), String> {
-                    let k = KCell::parse(&fs::read(path).map_err(|e| e.to_string())?)?;
-                    if (k.cell_x, k.cell_y) != (x, y) {
-                        return Err(format!("the file says it is cell {}_{}", k.cell_x, k.cell_y));
+                let o = Path::new(out);
+                let h_name = format!("{x}_{y}.lotheader");
+                let p_name = format!("world_{x}_{y}.lotpack");
+                let c_name = format!("chunkdata_{x}_{y}.bin");
+                let h_path = o.join(&h_name);
+                let p_path = o.join(&p_name);
+                let c_path = o.join(&c_name);
+
+                let res = (|| -> Result<Option<[(String, String); 3]>, String> {
+                    if opts.resume
+                        && non_empty_file(&h_path)
+                        && non_empty_file(&p_path)
+                        && non_empty_file(&c_path)
+                    {
+                        if hashes.is_some() {
+                            let hh = sha256::hex(&fs::read(&h_path).map_err(|e| e.to_string())?);
+                            let ph = sha256::hex(&fs::read(&p_path).map_err(|e| e.to_string())?);
+                            let ch = sha256::hex(&fs::read(&c_path).map_err(|e| e.to_string())?);
+                            return Ok(Some([(h_name, hh), (p_name, ph), (c_name, ch)]));
+                        }
+                        return Ok(None);
                     }
-                    let f = compile_cell(&k, &manifest, spawn.as_ref());
-                    let o = Path::new(out);
-                    fs::write(o.join(format!("{x}_{y}.lotheader")), f.header).map_err(|e| e.to_string())?;
-                    fs::write(o.join(format!("world_{x}_{y}.lotpack")), f.pack).map_err(|e| e.to_string())?;
-                    fs::write(o.join(format!("chunkdata_{x}_{y}.bin")), f.chunkdata).map_err(|e| e.to_string())
+                    let raw = fs::read(path).map_err(|e| e.to_string())?;
+                    let f = compile_kcell_bytes(&raw, Some((x, y)), &manifest, spawn.as_ref())?;
+                    write_atomic(&h_path, &f.header)?;
+                    write_atomic(&p_path, &f.pack)?;
+                    write_atomic(&c_path, blank_chunk)?;
+                    if let Some(ref bh) = blank_hash {
+                        let hh = sha256::hex(&f.header);
+                        let ph = sha256::hex(&f.pack);
+                        Ok(Some([(h_name, hh), (p_name, ph), (c_name, bh.clone())]))
+                    } else {
+                        Ok(None)
+                    }
                 })();
                 match res {
-                    Ok(()) => {
-                        done.fetch_add(1, Ordering::SeqCst);
+                    Ok(cell_hashes) => {
+                        if let (Some(ref store), Some(items)) = (&hashes, cell_hashes) {
+                            store.lock().unwrap().extend(items);
+                        }
+                        let cur = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if opts.progress {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let prev = last_report_ms.load(Ordering::Relaxed);
+                            if (cur == total || elapsed_ms.saturating_sub(prev) >= 250)
+                                && last_report_ms
+                                    .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                    .is_ok()
+                            {
+                                println!("progress {cur}/{total}");
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
                     }
                     Err(e) => errors.lock().unwrap().push(format!("{name}: {e}")),
                 }
@@ -277,7 +356,31 @@ fn compile(src: &str, out: &str, threads: usize) -> ExitCode {
         }
     });
     let errors = errors.into_inner().unwrap();
-    println!("{} of {} cells compiled into {out}", done.load(Ordering::SeqCst), cells.len());
+    let final_done = done.load(Ordering::Relaxed);
+    if opts.progress {
+        println!("progress {final_done}/{total}");
+        let _ = std::io::stdout().flush();
+    }
+    if errors.is_empty() {
+        if let (Some(h_out), Some(store)) = (opts.hashes, hashes) {
+            let mut items = store.into_inner().unwrap();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut json = String::with_capacity(items.len() * 96 + 4);
+            json.push('{');
+            for (idx, (k, v)) in items.iter().enumerate() {
+                if idx > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!("\"{k}\": \"{v}\""));
+            }
+            json.push('}');
+            if let Err(e) = write_atomic(Path::new(h_out), json.as_bytes()) {
+                eprintln!("{h_out}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    println!("{final_done} of {total} cells compiled into {out}");
     for e in errors.iter().take(5) {
         eprintln!("  {e}");
     }
@@ -378,11 +481,49 @@ fn cmd_render(args: &[&str]) -> ExitCode {
     }
 }
 
+fn cmd_compile(args: &[&str]) -> ExitCode {
+    if args.len() < 2 {
+        return ExitCode::from(2);
+    }
+    let (src, out) = (args[0], args[1]);
+    let mut opts = CompileOpts {
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        resume: false,
+        progress: false,
+        hashes: None,
+    };
+    let mut i = 2;
+    while i < args.len() {
+        match args[i] {
+            "--threads" if i + 1 < args.len() => {
+                let Ok(n) = args[i + 1].parse() else { return ExitCode::from(2) };
+                opts.threads = n;
+                i += 2;
+            }
+            "--resume" => {
+                opts.resume = true;
+                i += 1;
+            }
+            "--progress" => {
+                opts.progress = true;
+                i += 1;
+            }
+            "--hashes" if i + 1 < args.len() => {
+                opts.hashes = Some(args[i + 1]);
+                i += 2;
+            }
+            _ => return ExitCode::from(2),
+        }
+    }
+    compile(src, out, opts)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     match strs.as_slice() {
         ["source-worker-version"] => { println!("1"); ExitCode::SUCCESS }
+        ["compile-version"] => { println!("2"); ExitCode::SUCCESS }
         ["source-worker", job] => match worker::run(job) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
@@ -392,16 +533,12 @@ fn main() -> ExitCode {
         ["blank-chunkdata", input, output] => blank(input, output),
         ["export", lots, src] => export(lots, src, false),
         ["export", lots, src, "--keep-zombie"] => export(lots, src, true),
-        ["compile", src, out] => compile(src, out, std::thread::available_parallelism().map_or(1, |n| n.get())),
-        ["compile", src, out, "--threads", n] => match n.parse() {
-            Ok(n) => compile(src, out, n),
-            Err(_) => ExitCode::from(2),
-        },
+        ["compile", rest @ ..] => cmd_compile(rest),
         ["compare", a, b] => compare(a, b),
         ["tile-list", rest @ ..] => cmd_tile_list(rest),
         ["render", rest @ ..] => cmd_render(rest),
         _ => {
-            eprintln!("usage:\n  knoxlots verify <lots folder>\n  knoxlots rebuild <lots folder>\n  knoxlots blank-chunkdata <in> <out>\n  knoxlots export <lots> <src> [--keep-zombie]\n  knoxlots compile <src> <out> [--threads N]\n  knoxlots compare <a> <b>\n  knoxlots tile-list <lots> <ox> <oy> <X> <Y> <W> <H>\n  knoxlots render <lots> <sprites.bin> <out.raw> <ox> <oy> <X> <Y> <W> <H> <TW> [--max-level L] [--skip-blends]");
+            eprintln!("usage:\n  knoxlots verify <lots folder>\n  knoxlots rebuild <lots folder>\n  knoxlots blank-chunkdata <in> <out>\n  knoxlots export <lots> <src> [--keep-zombie]\n  knoxlots compile <src> <out> [--threads N] [--resume] [--progress] [--hashes <path>]\n  knoxlots compare <a> <b>\n  knoxlots tile-list <lots> <ox> <oy> <X> <Y> <W> <H>\n  knoxlots render <lots> <sprites.bin> <out.raw> <ox> <oy> <X> <Y> <W> <H> <TW> [--max-level L] [--skip-blends]");
             ExitCode::from(2)
         }
     }
