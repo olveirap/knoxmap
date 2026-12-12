@@ -398,6 +398,8 @@ Everything the app does also works from the command line inside `.venv`:
 
 ```bat
 .venv\Scripts\python -m knoxbuild output\mytown --preset city --set max_levels=12
+.venv\Scripts\python -m knoxbuild output\mytown --auto-classify
+.venv\Scripts\python -m knoxbuild.classify output\mytown --apply-baseline
 .venv\Scripts\python -m knoxbuild output\mytown --set arch_style=cn
 .venv\Scripts\python tools\compile_map.py output\mytown
 .venv\Scripts\python tools\render_ground.py output\mytown street.png 300 300 40 40
