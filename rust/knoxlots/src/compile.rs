@@ -338,7 +338,7 @@ pub fn compile_kcell_bytes(
 /// A cell source made from existing lot files (to check the compiler, or to move a
 /// map made elsewhere). `keep_zombie` stores the header's bytes; without it they are
 /// left for the spawn map.
-pub fn export_cell(cell_x: u32, cell_y: u32, header: &Header, pack: &Pack, keep_zombie: bool) -> Result<KCell, String> {
+pub fn export_cell(cell_x: i32, cell_y: i32, header: &Header, pack: &Pack, keep_zombie: bool) -> Result<KCell, String> {
     let levels = (header.max_z - header.min_z + 1) as usize;
     let squares = crate::cell::Cell::from_pack(&header.tiles, pack, levels)?;
     Ok(KCell {
